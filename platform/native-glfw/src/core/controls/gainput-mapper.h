@@ -1,12 +1,14 @@
 #pragma once
 
+#include <cheryl/export.h>
+
 #if CHERYL_NATIVE_INPUT
 #include <gainput/gainput.h>
 #include <unordered_set>
 #include <core/controls/input-bindings.h>
 #include <core/diagnostics.h>
 
-namespace CE::Platform::GLFW {
+namespace CE::Platform::GLFW::Detail {
     class GainputMapper final : public gainput::InputListener,
                                 public CE::Input::Actions::Bindings {
         gainput::InputManager& manager_;
