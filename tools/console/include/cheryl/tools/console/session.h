@@ -2,6 +2,8 @@
 
 #include <cheryl/tools/console/registry.h>
 
+#include <span>
+
 namespace CE::Tools::Console {
     class CE_TYPE_API Session {
         struct Entry {
@@ -15,6 +17,10 @@ namespace CE::Tools::Console {
         std::size_t capacity_;
         bool accepting_ = true, pumping_ = false;
         const Result& result(const Entry&) const noexcept;
+        void step(Entry&) noexcept;
+        friend class Presentation::Model;
+        CE_CONSOLE_API Checked<void> pump_request(std::uint64_t id) noexcept;
+        CE_CONSOLE_API Checked<void> pump_remaining(std::span<const std::uint64_t> excluded) noexcept;
     public:
         CE_CONSOLE_API explicit Session(Context context, std::size_t capacity = max_requests);
         Session(const Session&) = delete;

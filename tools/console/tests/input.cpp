@@ -38,7 +38,7 @@ namespace CE::Tools::Console {
                 begin_input_poll();
                 for (const auto& payload : payloads) {
                     const auto* button = std::get_if<Events::Button>(&payload);
-                    const bool mouse = std::holds_alternative<Events::Pointer>(payload) ||
+                    const bool mouse = std::holds_alternative<Events::Pointer>(payload) || std::holds_alternative<Events::Scroll>(payload) ||
                         (button && button->mouse_button != MouseButton::Unknown);
                     capture_buffer().record(mouse ? mouse_id() : keyboard_id(),
                         mouse ? DeviceKind::Mouse : DeviceKind::Keyboard, payload);
@@ -102,12 +102,127 @@ namespace CE::Tools::Console {
         EXPECT_FALSE(fixture.send({Events::Text{U'`'}, Events::Text{U'~'}, Events::Text{U'x'}}));
         EXPECT_EQ(fixture.field().GetValue(), "`~x");
         EXPECT_FALSE(fixture.send({key(KeyboardKey::GraveAccent, press, Modifiers::Shift),
-            Events::Text{U'~', KeyboardKey::GraveAccent}}));
+            Events::Text{U'~', KeyboardKey::GraveAccent}, key(KeyboardKey::GraveAccent, release)}));
         EXPECT_FALSE(fixture.view.visible());
         EXPECT_FALSE(fixture.session.owns_keyboard_focus());
         EXPECT_TRUE(fixture.send({}));
         EXPECT_FALSE(fixture.send({key(KeyboardKey::GraveAccent, press, Modifiers::Shift)}));
         EXPECT_TRUE(fixture.view.visible());
+    }
+
+    TEST(ConsoleInput, HiddenBindingsRunAfterArbitration) {
+        Fixture fixture;
+        ASSERT_TRUE(fixture.model.submit("bind F8 \"echo binding-ran\""));
+        ASSERT_TRUE(fixture.model.submit("clear"));
+        EXPECT_TRUE(fixture.send({key(KeyboardKey::F8)}));
+        fixture.model.pump();
+        EXPECT_NE(fixture.model.text().find("binding-ran"), std::string::npos);
+        EXPECT_FALSE(fixture.view.visible());
+        EXPECT_TRUE(fixture.send({key(KeyboardKey::F8, release)}));
+    }
+
+    TEST(ConsoleInput, ToggleBatchVetoesEarlierBindingPress) {
+        Fixture fixture;
+        ASSERT_TRUE(fixture.model.submit("bind F8 \"echo binding-ran\""));
+        ASSERT_TRUE(fixture.model.submit("clear"));
+        EXPECT_FALSE(fixture.send({key(KeyboardKey::F8), key(KeyboardKey::GraveAccent)}));
+        fixture.model.pump();
+        EXPECT_TRUE(fixture.view.visible());
+        EXPECT_EQ(fixture.model.text().find("binding-ran"), std::string::npos);
+        EXPECT_FALSE(fixture.send({key(KeyboardKey::GraveAccent, release), key(KeyboardKey::GraveAccent), key(KeyboardKey::F8, release)}));
+        EXPECT_FALSE(fixture.view.visible());
+        EXPECT_TRUE(fixture.send({}));
+        EXPECT_TRUE(fixture.send({key(KeyboardKey::F8)}));
+        fixture.model.pump();
+        EXPECT_NE(fixture.model.text().find("binding-ran"), std::string::npos);
+    }
+
+    TEST(ConsoleInput, BoundToggleOpensAndClosesOnce) {
+        Fixture fixture;
+        ASSERT_TRUE(fixture.model.submit("bind F8 toggleconsole"));
+        EXPECT_FALSE(fixture.send({key(KeyboardKey::F8)}));
+        EXPECT_TRUE(fixture.view.visible());
+        EXPECT_TRUE(fixture.session.owns_keyboard_focus());
+        EXPECT_TRUE(fixture.input.transitioned());
+        const auto activity = fixture.view.activity();
+        fixture.view.update();
+        EXPECT_EQ(fixture.view.activity(), activity);
+        EXPECT_TRUE(fixture.view.visible());
+        EXPECT_FALSE(fixture.send({key(KeyboardKey::F8, release)}));
+        EXPECT_FALSE(fixture.send({key(KeyboardKey::F8)}));
+        EXPECT_FALSE(fixture.view.visible());
+        EXPECT_FALSE(fixture.session.owns_keyboard_focus());
+        EXPECT_TRUE(fixture.input.transitioned());
+        EXPECT_FALSE(fixture.send({key(KeyboardKey::F8, release)}));
+        EXPECT_TRUE(fixture.send({}));
+        ASSERT_TRUE(fixture.model.submit("toggleconsole"));
+        fixture.view.update();
+        EXPECT_TRUE(fixture.view.visible());
+        const auto typed_activity = fixture.view.activity();
+        fixture.view.update();
+        EXPECT_EQ(fixture.view.activity(), typed_activity);
+    }
+
+    TEST(ConsoleInput, FocusTakeoverReleasesBoundAlias) {
+        Fixture fixture;
+        ASSERT_TRUE(fixture.model.submit("alias +hold \"echo held\"; alias -hold \"echo released\"; bind F8 +hold"));
+        ASSERT_TRUE(fixture.model.submit("clear"));
+        EXPECT_TRUE(fixture.send({key(KeyboardKey::F8)}));
+        fixture.model.pump();
+        EXPECT_NE(fixture.model.text().find("held"), std::string::npos);
+        EXPECT_FALSE(fixture.send({key(KeyboardKey::GraveAccent)}));
+        fixture.model.pump();
+        EXPECT_TRUE(fixture.view.visible());
+        EXPECT_NE(fixture.model.text().find("released"), std::string::npos);
+    }
+
+    TEST(ConsoleInput, UnboundGraveDoesNotToggle) {
+        Fixture fixture;
+        ASSERT_TRUE(fixture.model.submit("unbind BACKQUOTE"));
+        EXPECT_TRUE(fixture.send({key(KeyboardKey::GraveAccent), key(KeyboardKey::GraveAccent, release)}));
+        EXPECT_FALSE(fixture.view.visible());
+        EXPECT_FALSE(fixture.session.owns_keyboard_focus());
+        ASSERT_TRUE(fixture.model.submit("unbindall"));
+        EXPECT_TRUE(fixture.send({key(KeyboardKey::GraveAccent), key(KeyboardKey::GraveAccent, release)}));
+        EXPECT_FALSE(fixture.view.visible());
+    }
+
+    TEST(ConsoleInput, ReboundGraveRunsItsCommand) {
+        Fixture fixture;
+        ASSERT_TRUE(fixture.model.submit("bind BACKQUOTE \"echo rebound\""));
+        ASSERT_TRUE(fixture.model.submit("clear"));
+        EXPECT_TRUE(fixture.send({key(KeyboardKey::GraveAccent), key(KeyboardKey::GraveAccent, release)}));
+        fixture.model.pump();
+        EXPECT_FALSE(fixture.view.visible());
+        EXPECT_NE(fixture.model.text().find("rebound"), std::string::npos);
+    }
+
+    TEST(ConsoleInput, BoundToggleVetoesEarlierConsoleEnter) {
+        Fixture fixture;
+        ASSERT_TRUE(fixture.model.submit("bind F8 toggleconsole"));
+        EXPECT_FALSE(fixture.send({key(KeyboardKey::GraveAccent), key(KeyboardKey::GraveAccent, release)}));
+        ASSERT_TRUE(fixture.view.visible());
+        fixture.field().SetValue("echo should-not-run");
+        const auto history = fixture.model.history().size();
+        EXPECT_FALSE(fixture.send({key(KeyboardKey::Enter), key(KeyboardKey::F8)}));
+        fixture.model.pump();
+        EXPECT_FALSE(fixture.view.visible());
+        EXPECT_EQ(fixture.model.history().size(), history);
+        EXPECT_EQ(fixture.model.text().find("should-not-run"), std::string::npos);
+        EXPECT_EQ(fixture.field().GetValue(), "echo should-not-run");
+    }
+
+    TEST(ConsoleInput, WheelToggleUsesWholeRecordParity) {
+        Fixture fixture;
+        ASSERT_TRUE(fixture.model.submit("bind MWHEELUP toggleconsole"));
+        EXPECT_FALSE(fixture.send({Events::Scroll{0, 2}}));
+        EXPECT_FALSE(fixture.view.visible());
+        EXPECT_FALSE(fixture.session.owns_keyboard_focus());
+        EXPECT_TRUE(fixture.input.transitioned());
+        EXPECT_FALSE(fixture.send({Events::Scroll{0, 1}}));
+        EXPECT_TRUE(fixture.view.visible());
+        EXPECT_FALSE(fixture.send({Events::Scroll{0, 1}}));
+        EXPECT_FALSE(fixture.view.visible());
     }
 
     TEST(ConsoleInput, CustomDocumentNeedsOnlyOutputPromptAndSuggestions) {
@@ -214,7 +329,7 @@ namespace CE::Tools::Console {
             fixture.session.handle_input(filtered, false);
         }));
         EXPECT_TRUE(fixture.view.visible());
-        EXPECT_FALSE(fixture.send({key(KeyboardKey::GraveAccent)}));
+        EXPECT_FALSE(fixture.send({key(KeyboardKey::GraveAccent, release), key(KeyboardKey::GraveAccent)}));
         EXPECT_FALSE(fixture.send({key(KeyboardKey::W, release)}));
         EXPECT_TRUE(fixture.send({key(KeyboardKey::W), key(KeyboardKey::W, release)}));
     }
@@ -228,7 +343,7 @@ namespace CE::Tools::Console {
         EXPECT_TRUE(fixture.send({key(KeyboardKey::W)}));
         EXPECT_FALSE(fixture.send({down, key(KeyboardKey::A), key(KeyboardKey::GraveAccent),
             key(KeyboardKey::D), Events::Pointer{20, 20}}));
-        EXPECT_FALSE(fixture.send({key(KeyboardKey::GraveAccent), up,
+        EXPECT_FALSE(fixture.send({key(KeyboardKey::GraveAccent, release), key(KeyboardKey::GraveAccent), up,
             key(KeyboardKey::W, release), key(KeyboardKey::A, release), key(KeyboardKey::D, release)}));
         EXPECT_TRUE(fixture.send({down, up, key(KeyboardKey::W), key(KeyboardKey::W, release)}));
     }
@@ -263,7 +378,8 @@ namespace CE::Tools::Console {
 
     TEST(ConsoleInput, MultipleTogglesAndUndrawableDoNotAcquireFocus) {
         Fixture fixture;
-        EXPECT_FALSE(fixture.send({key(KeyboardKey::GraveAccent), key(KeyboardKey::GraveAccent)}));
+        EXPECT_FALSE(fixture.send({key(KeyboardKey::GraveAccent), key(KeyboardKey::GraveAccent, release),
+            key(KeyboardKey::GraveAccent), key(KeyboardKey::GraveAccent, release)}));
         EXPECT_FALSE(fixture.view.visible());
         EXPECT_FALSE(fixture.input.handle_input(fixture.source.emit({key(KeyboardKey::GraveAccent)})->records, false));
         EXPECT_FALSE(fixture.view.visible());

@@ -2,6 +2,7 @@
 
 #include <cheryl/tools/console/session.h>
 #include <cheryl/tools/console/parser.h>
+#include <cheryl/core/controls/input-record.h>
 #include <optional>
 #include <span>
 #include <string>
@@ -31,6 +32,8 @@ namespace CE::Tools::Console::Presentation {
     };
 
     class CE_TYPE_API Model {
+        struct Live;
+        std::unique_ptr<Live> live_;
         struct DisplayEntry {
             std::uint64_t request;
             std::string text;
@@ -51,6 +54,13 @@ namespace CE::Tools::Console::Presentation {
         void write(std::string text, std::uint64_t request = 0);
         void refuse(std::string_view line, Core::Failure failure);
         void refresh();
+        bool reserved(std::string_view command) const;
+        bool toggle_command(std::string_view command) const;
+        bool execute(std::string_view line, bool streamed, std::uint64_t source, bool cleanup);
+        bool run(std::string_view text, bool streamed, std::uint64_t source = 0, bool cleanup = false);
+        void binding_events();
+        void pump_stream();
+        void release_held(bool all);
         std::string_view command_target(std::string_view command) const noexcept;
         std::vector<Core::Descriptor> commands() const;
 
@@ -67,6 +77,15 @@ namespace CE::Tools::Console::Presentation {
         CE_CONSOLE_API bool submit(std::string_view line);
         CE_CONSOLE_API void pump();
         CE_CONSOLE_API void close() noexcept;
+        CE_CONSOLE_API void
+        handle_bindings(std::span<const CE::Input::Events::Record> records, bool admitted, bool console_selected = false);
+        CE_CONSOLE_API void configure_toggle(std::optional<CE::Input::KeyboardKey> key);
+        CE_CONSOLE_API std::vector<std::uint64_t>
+        prepare_bindings(std::span<const CE::Input::Events::Record> records, bool admitted, bool console_selected = false);
+        CE_CONSOLE_API void release_bindings();
+        CE_CONSOLE_API std::uint64_t console_toggles() const noexcept;
+        CE_CONSOLE_API std::string configuration() const;
+        CE_CONSOLE_API bool restore_configuration(std::string_view text);
         CE_CONSOLE_API void help(std::string_view command = {});
         CE_CONSOLE_API std::vector<std::string> suggestions(std::string_view line);
         CE_CONSOLE_API std::string complete(std::string_view line);
@@ -78,7 +97,7 @@ namespace CE::Tools::Console::Presentation {
         std::span<const Entry> entries() const noexcept { return entries_; }
         std::span<const std::string> history() const noexcept { return history_; }
         const std::optional<Core::Failure>& failure() const noexcept { return failure_; }
-        bool accepting() const noexcept { return !closed_ && client_->session().accepting(); }
+        CE_CONSOLE_API bool accepting() const noexcept;
     };
 
     CE_CONSOLE_API std::string escaped(std::string_view text);

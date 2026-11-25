@@ -16,6 +16,13 @@ namespace CE::Tools::Console {
                     (byte >= '0' && byte <= '9') || byte == '.' || byte == '_' || byte == '-';
             });
         }
+        bool command_name_valid(std::string_view name) {
+            if (name.size() > 64)
+                return false;
+            if (!name.empty() && (name.front() == '+' || name.front() == '-'))
+                name.remove_prefix(1);
+            return name_valid(name);
+        }
         Checked<void> schema_valid(const Schema& schema, std::size_t depth, std::size_t& nodes) {
             if (depth > max_depth || ++nodes > max_nodes || schema.choices.size() > max_commands ||
                 schema.fields.size() > max_arguments || schema.children.size() > max_arguments ||
@@ -205,7 +212,7 @@ namespace CE::Tools::Console {
         try {
             if ((descriptor.kind != Kind::Query && descriptor.kind != Kind::Setting && descriptor.kind != Kind::Action) ||
                 (descriptor.timing != Timing::OwnerImmediate && descriptor.timing != Timing::OwnerProgress) ||
-                !name_valid(descriptor.name) || !name_valid(descriptor.domain) ||
+                !command_name_valid(descriptor.name) || !name_valid(descriptor.domain) ||
                 descriptor.help.size() > max_text || !valid_utf8(descriptor.help) ||
                 descriptor.arguments.size() > max_arguments || signature.size() != descriptor.arguments.size() || !handler)
                 return std::unexpected(Failure{Code::Schema});

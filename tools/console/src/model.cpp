@@ -1,9 +1,13 @@
 #include <cheryl/tools/console/model.h>
+#include <cheryl/tools/console/command-buffer.h>
+#include <cheryl/tools/console/bindings.h>
 
 #include <algorithm>
 #include <array>
 #include <format>
 #include <limits>
+#include <map>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -12,6 +16,15 @@ namespace CE::Tools::Console::Presentation {
 
     namespace {
         constexpr std::array builtins = {
+            std::pair<std::string_view, std::string_view>{"alias", "alias [name [commands]] - Define or list command aliases."},
+            std::pair<std::string_view, std::string_view>{"bind", "bind <key|modifier+key> [commands] - Set or inspect a binding."},
+            std::pair<std::string_view, std::string_view>{"bindlist", "List bound keys and commands."},
+            std::pair<std::string_view, std::string_view>{"key_listboundkeys", "List bound keys and commands."},
+            std::pair<std::string_view, std::string_view>{"unbind", "unbind <key|modifier+key> - Remove a binding."},
+            std::pair<std::string_view, std::string_view>{"unbindall", "Remove all key bindings."},
+            std::pair<std::string_view, std::string_view>{"unalias", "unalias <name> - Remove a command alias."},
+            std::pair<std::string_view, std::string_view>{"unaliasall", "Remove all command aliases."},
+            std::pair<std::string_view, std::string_view>{"toggleconsole", "Open or close the developer console."},
             std::pair<std::string_view, std::string_view>{"clear", "Clear the console output."},
             std::pair<std::string_view, std::string_view>{"echo", "echo <text> - Print text to the console."},
             std::pair<std::string_view, std::string_view>{"exit", "Close the application."},
@@ -184,7 +197,7 @@ namespace CE::Tools::Console::Presentation {
         }
 
         std::string quote(std::string_view token) {
-            if (token.find_first_of(" \t\"'\\") == std::string_view::npos)
+            if (token.find_first_of(" \t\"'\\;/") == std::string_view::npos)
                 return std::string{token};
             std::string result = "\"";
             for (const auto character : token) {
@@ -196,13 +209,56 @@ namespace CE::Tools::Console::Presentation {
         }
     }
 
-    Model::Model(std::shared_ptr<Connection> connection) : client_(std::move(connection)) {
+    struct Model::Live {
+        struct Stream {
+            Core::BoundRequest request;
+            std::string line;
+            bool cleanup;
+            std::uint64_t source;
+            std::uint64_t retained = 0;
+            std::unique_ptr<Core::Session> session;
+        };
+        struct Held {
+            Core::BoundRequest request;
+            std::uint64_t source;
+        };
+        struct Prepared {
+            BindingEvent event;
+            bool routed_toggle;
+        };
+        Core::CommandBuffer buffer;
+        Bindings bindings;
+        std::vector<Stream> stream;
+        std::vector<Held> held, active;
+        std::map<std::uint64_t, std::vector<std::string>> releases;
+        std::vector<BindingEvent> events;
+        std::vector<Prepared> prepared_events;
+        std::set<std::string> touched;
+        std::set<std::uint64_t> retired;
+        bool prepared = false, prepared_blocked = false, configured = false, cleared = false;
+        std::uint64_t toggles = 0;
+        bool console_lane = false, buffering = false;
+        bool pumping = false, closing = false, close_requested = false, release_requested = false;
+        static constexpr std::size_t pending_limit = 1024;
+    };
+
+    Model::Model(std::shared_ptr<Connection> connection)
+    : live_(std::make_unique<Live>()), client_(std::move(connection)) {
         if (!client_) throw std::invalid_argument("Console Model requires an owned connection");
         entries_.reserve(Core::max_requests);
         scope_ = client_->scope();
         notice_ = "Type help for a list of commands.\n";
     }
     Model::~Model() { close(); }
+
+    bool Model::accepting() const noexcept {
+        return !closed_ && !live_->pumping && !live_->closing && !live_->close_requested && client_->session().accepting();
+    }
+
+    bool Model::reserved(std::string_view command) const {
+        const bool meta = command == "alias" || command == "unalias" || command == "unaliasall";
+        return client_->registry().registered(command_target(command)) || (!meta && builtin(command));
+    }
 
     std::string_view Model::command_target(std::string_view command) const noexcept {
         auto& registry = client_->registry();
@@ -236,6 +292,14 @@ namespace CE::Tools::Console::Presentation {
                 descriptors.push_back(std::move(descriptor));
             }
         }
+        for (const auto& alias : live_->buffer.aliases()) {
+            if (!reserved(alias.name)) {
+                Core::Descriptor descriptor;
+                descriptor.name = alias.name;
+                descriptor.help = "alias: " + alias.body;
+                descriptors.push_back(std::move(descriptor));
+            }
+        }
         std::ranges::sort(descriptors, {}, &Core::Descriptor::name);
         return descriptors;
     }
@@ -257,6 +321,8 @@ namespace CE::Tools::Console::Presentation {
     void Model::refuse(std::string_view line, Core::Failure failure) {
         failure_ = failure;
         notice_.clear();
+        if (live_->buffering)
+            return;
         std::string message;
         if (!line.empty()) {
             message = "] ";
@@ -285,18 +351,69 @@ namespace CE::Tools::Console::Presentation {
             refuse(line, *failure);
             return false;
         }
-        if (!accepting()) {
-            refuse(line, {Core::Code::Expired});
+        if (!accepting() || live_->pumping) {
+            refuse(line, {live_->pumping ? Core::Code::Reentrant : Core::Code::Expired});
             return false;
         }
+        if (trimmed(line).empty())
+            return true;
+        remember(line);
+        return run(line, false);
+    }
+
+    bool Model::run(std::string_view text, bool streamed, std::uint64_t source, bool cleanup) {
+        failure_.reset();
+        notice_.clear();
+        const auto toggles = live_->toggles;
+        Core::Checked<void> result;
+        {
+            live_->buffering = true;
+            struct Reset {
+                bool& buffering;
+                ~Reset() { buffering = false; }
+            } reset{live_->buffering};
+            result = live_->buffer.run(
+                text,
+                [&](std::string_view line) -> Core::Checked<void> {
+                    const bool original = !streamed && trimmed(text) == trimmed(line);
+                    if (execute(original ? text : line, streamed, source, cleanup))
+                        return {};
+                    auto failure = failure_.value_or(Core::Failure{Core::Code::Owner});
+                    if (original) {
+                        const auto offset = static_cast<std::size_t>(trimmed(text).data() - text.data());
+                        failure.offset = failure.offset >= offset ? failure.offset - offset : 0;
+                    }
+                    return std::unexpected(failure);
+                },
+                [&](std::string_view name) { return reserved(name); }, [&](std::string_view output) { write(std::string{output}); }
+            );
+        }
+        const auto failure = result ? std::optional<Core::Failure>{} : std::optional{result.error()};
+        if (toggles != live_->toggles)
+            release_bindings();
+        else
+            binding_events();
+        if (failure) {
+            refuse(text, *failure);
+            return false;
+        }
+        failure_.reset();
+        return true;
+    }
+
+    bool Model::execute(std::string_view line, bool streamed, std::uint64_t source, bool cleanup) {
         const auto command_line = trimmed(line);
         if (command_line.empty())
             return true;
-        remember(line);
         const auto separator = command_line.find_first_of(" \t");
-        const auto command = command_line.substr(0, separator);
+        const auto typed_command = command_line.substr(0, separator);
         const auto arguments = separator == std::string_view::npos ? std::string_view{} : trimmed(command_line.substr(separator));
         auto& registry = client_->registry();
+        std::string normalized{typed_command};
+        std::ranges::transform(normalized, normalized.begin(), [](unsigned char byte) {
+            return byte >= 'A' && byte <= 'Z' ? byte + 'a' - 'A' : byte;
+        });
+        const auto command = registry.registered(typed_command) ? typed_command : std::string_view{normalized};
         const auto context = client_->context();
         const auto target = command_target(command);
         // Hidden registrations must still bind through their authority gate.
@@ -304,6 +421,79 @@ namespace CE::Tools::Console::Presentation {
         if (builtin(command) && !registered) {
             failure_.reset();
             notice_.clear();
+            if (command == "bind" || command == "unbind" || command == "unbindall" || command == "bindlist" ||
+                command == "key_listboundkeys") {
+                // Meta command bodies have their own limit; typed command arguments keep Core's limits.
+                const auto parts = Core::command_tokens(line);
+                if (!parts) {
+                    refuse(line, parts.error());
+                    return false;
+                }
+                const auto& tokens = *parts;
+                if (command == "bind" && tokens.size() == 1) {
+                    write("bind <key|modifier+key> [commands]\n");
+                    return true;
+                }
+                if ((command == "bind" && tokens.size() < 2) || (command == "unbind" && tokens.size() != 2) ||
+                    (command != "bind" && command != "unbind" && tokens.size() != 1)) {
+                    refuse(line, {Core::Code::Arguments, line.size(), 0});
+                    return false;
+                }
+                if (command == "bind" && tokens.size() == 2) {
+                    const auto key = Bindings::canonical_key(tokens[1]);
+                    if (!key) {
+                        refuse(line, key.error());
+                        return false;
+                    }
+                    const auto bound = live_->bindings.lookup(*key);
+                    write(quote(*key) + (bound ? " = " + quote(*bound) : " is not bound") + '\n');
+                } else if (command == "bind") {
+                    std::string body;
+                    for (std::size_t index = 2; index < tokens.size(); ++index) {
+                        if (index != 2)
+                            body += ' ';
+                        body += tokens[index];
+                    }
+                    const auto key = Bindings::canonical_key(tokens[1]);
+                    if (!key) {
+                        refuse(line, key.error());
+                        return false;
+                    }
+                    const auto trigger = key->substr(key->rfind('+') == std::string::npos ? 0 : key->rfind('+') + 1);
+                    const auto result = live_->bindings.bind(*key, body);
+                    if (!result) {
+                        refuse(line, result.error());
+                        return false;
+                    }
+                    live_->touched.insert(trigger);
+                } else if (command == "unbind") {
+                    const auto key = Bindings::canonical_key(tokens[1]);
+                    if (!key) {
+                        refuse(line, key.error());
+                        return false;
+                    }
+                    live_->touched.insert(key->substr(key->rfind('+') == std::string::npos ? 0 : key->rfind('+') + 1));
+                    const auto result = live_->bindings.unbind(*key);
+                    if (!result) {
+                        refuse(line, result.error());
+                        return false;
+                    }
+                } else if (command == "unbindall") {
+                    live_->cleared = true;
+                    live_->bindings.clear();
+                } else {
+                    for (const auto& binding : live_->bindings.definitions())
+                        write(quote(binding.key) + " " + quote(binding.command) + '\n');
+                }
+                auto releases = live_->bindings.take_releases();
+                if (live_->prepared)
+                    for (const auto& release : releases)
+                        live_->retired.insert(release.source);
+                live_->events.insert(
+                    live_->events.end(), std::make_move_iterator(releases.begin()), std::make_move_iterator(releases.end())
+                );
+                return true;
+            }
             if (command == "echo") {
                 const auto text = echo_text(arguments, arguments.empty() ? line.size() : static_cast<std::size_t>(arguments.data() - line.data()));
                 if (!text) {
@@ -320,9 +510,13 @@ namespace CE::Tools::Console::Presentation {
             }
             const auto count = parsed->tokens.size();
             if ((command == "help" && count > 2) || (command == "find" && count != 2) ||
-                ((command == "clear" || command == "quit" || command == "exit") && count != 1)) {
+                ((command == "clear" || command == "quit" || command == "exit" || command == "toggleconsole") && count != 1)) {
                 refuse(line, {Core::Code::Arguments, line.size(), 0});
                 return false;
+            }
+            if (command == "toggleconsole") {
+                ++live_->toggles;
+                return true;
             }
             if (command == "clear") {
                 display_.clear();
@@ -351,6 +545,13 @@ namespace CE::Tools::Console::Presentation {
             return false;
         }
         const auto bind = [&]() -> Core::Checked<Core::BoundRequest> {
+            if ((command.starts_with('+') || command.starts_with('-')) && arguments.empty()) {
+                const auto descriptor = registry.describe(target, context);
+                if (!descriptor)
+                    return std::unexpected(descriptor.error());
+                if (descriptor->arguments.size() == 1 && descriptor->arguments.front().schema.type == Core::Type::Unsigned)
+                    return registry.bind(target, {Core::Value::unsigned_integer(source)}, context);
+            }
             if (command == "echo") {
                 const auto descriptor = registry.describe(target, context);
                 if (!descriptor)
@@ -363,14 +564,14 @@ namespace CE::Tools::Console::Presentation {
                     return registry.bind(target, {Core::Value::text(*text)}, context);
                 }
             }
-            if (target == command)
+            if (target == typed_command)
                 return Core::bind_text(registry, context, line);
-            const auto offset = static_cast<std::size_t>(command.data() - line.data());
+            const auto offset = static_cast<std::size_t>(typed_command.data() - line.data());
             std::string translated{line};
-            translated.replace(offset, command.size(), target);
+            translated.replace(offset, typed_command.size(), target);
             auto bound = Core::bind_text(registry, context, translated);
             if (!bound)
-                return std::unexpected(original_failure(bound.error(), offset, command.size(), target.size()));
+                return std::unexpected(original_failure(bound.error(), offset, typed_command.size(), target.size()));
             return bound;
         };
         auto bound = bind();
@@ -378,11 +579,71 @@ namespace CE::Tools::Console::Presentation {
             refuse(line, bound.error());
             return false;
         }
+        const bool prefixed = target.starts_with('+') || target.starts_with('-');
+        if (prefixed && bound->descriptor().timing != Core::Timing::OwnerImmediate) {
+            refuse(line, {Core::Code::Unsupported});
+            return false;
+        }
+        if (streamed || prefixed) {
+            if (!cleanup && live_->stream.size() >= Live::pending_limit) {
+                refuse(line, {Core::Code::Capacity});
+                return false;
+            }
+            auto holder = source;
+            const auto& descriptor = bound->descriptor();
+            const bool sourced = descriptor.arguments.size() == 1 && descriptor.arguments.front().schema.type == Core::Type::Unsigned;
+            if (prefixed && sourced)
+                holder = std::get<std::uint64_t>(bound->arguments().front().data);
+            auto positive = std::string{target};
+            if (prefixed)
+                positive.front() = '+';
+            const auto matches = [&](const Live::Held& held) { return held.request.descriptor().name == positive; };
+            const auto same_holder = [&](const Live::Held& held) {
+                return matches(held) && held.source == holder &&
+                       (descriptor.arguments.empty() || sourced || std::ranges::equal(held.request.arguments(), bound->arguments()));
+            };
+            if (prefixed && target.front() == '+' && live_->held.size() >= Live::pending_limit &&
+                !std::ranges::any_of(live_->held, same_holder)) {
+                refuse(line, {Core::Code::Capacity});
+                return false;
+            }
+            Live::Stream scheduled{*bound, std::string{line}, cleanup, holder, 0, {}};
+            if (live_->stream.size() == live_->stream.capacity())
+                live_->stream.reserve(std::max<std::size_t>(8, live_->stream.capacity() * 2));
+            // Zero-argument host commands receive effective transitions. Source-aware
+            // commands receive every source and can implement richer button state.
+            if (prefixed && descriptor.arguments.empty()) {
+                if (target.front() == '+') {
+                    if (std::ranges::any_of(live_->held, same_holder))
+                        return true;
+                    const bool already = std::ranges::any_of(live_->held, matches) || std::ranges::any_of(live_->active, matches);
+                    live_->held.push_back({*bound, holder});
+                    if (already)
+                        return true;
+                } else {
+                    std::erase_if(live_->held, [&](const auto& held) { return matches(held) && (!holder || held.source == holder); });
+                    if (holder && std::ranges::any_of(live_->held, matches))
+                        return true;
+                }
+            } else if (prefixed && target.front() == '+') {
+                if (!std::ranges::any_of(live_->held, same_holder))
+                    live_->held.push_back({*bound, holder});
+            } else if (prefixed) {
+                std::erase_if(live_->held, [&](const auto& held) { return matches(held) && (!holder || same_holder(held)); });
+            }
+            live_->stream.push_back(std::move(scheduled));
+            failure_.reset();
+            notice_.clear();
+            return true;
+        }
         if (entries_.size() >= Core::max_requests || next_id_ == std::numeric_limits<std::uint64_t>::max()) {
             refuse(line, {Core::Code::Capacity});
             write("Request capacity reached; retained IDs are never evicted. Create a new Model for a fresh session.\n");
             return false;
         }
+        Live::Stream scheduled{*bound, std::string{line}, false, 0, next_id_, {}};
+        if (live_->stream.size() == live_->stream.capacity())
+            live_->stream.reserve(std::max<std::size_t>(8, live_->stream.capacity() * 2));
         entries_.push_back({next_id_, std::string{line}, bound->descriptor().result, {}});
         const auto submitted = client_->session().submit(next_id_, *bound);
         if (!submitted) {
@@ -390,6 +651,7 @@ namespace CE::Tools::Console::Presentation {
             refuse(line, submitted.error());
             return false;
         }
+        live_->stream.push_back(std::move(scheduled));
         ++next_id_;
         entries_.back().result = **submitted;
         write(std::string{line}, entries_.back().id);
@@ -405,17 +667,414 @@ namespace CE::Tools::Console::Presentation {
                 entry.result = **result;
         }
     }
-    void Model::pump() {
-        if (!closed_) {
-            const auto pumped = client_->session().pump();
-            if (!pumped)
-                refuse({}, pumped.error());
+    void Model::pump_stream() {
+        for (auto& pending : live_->stream) {
+            if (live_->close_requested && !pending.cleanup)
+                continue;
+            if (pending.retained) {
+                const auto pumped = client_->session().pump_request(pending.retained);
+                if (!pumped)
+                    refuse(pending.line, pumped.error());
+                continue;
+            }
+            if (pending.cleanup && pending.request.descriptor().name.starts_with('-') && pending.request.arguments().empty()) {
+                auto positive = pending.request.descriptor().name;
+                positive.front() = '+';
+                if (!std::ranges::any_of(live_->active, [&](const auto& held) { return held.request.descriptor().name == positive; }))
+                    continue;
+            }
+            if (!pending.session) {
+                pending.session = std::make_unique<Core::Session>(client_->context(), 1);
+                const auto accepted = pending.session->submit(1, pending.request);
+                if (!accepted) {
+                    refuse(pending.line, accepted.error());
+                    continue;
+                }
+            }
+            static_cast<void>(pending.session->pump());
+            const auto result = pending.session->lookup(1);
+            if (!result || !Core::terminal((*result)->stage))
+                continue;
+            const auto& name = pending.request.descriptor().name;
+            const bool prefixed = name.starts_with('+') || name.starts_with('-');
+            if (prefixed) {
+                auto positive = name;
+                positive.front() = '+';
+                const bool zero = pending.request.arguments().empty();
+                const bool sourced = pending.request.descriptor().arguments.size() == 1 &&
+                                     pending.request.descriptor().arguments.front().schema.type == Core::Type::Unsigned;
+                const auto same_name = [&](const Live::Held& held) { return held.request.descriptor().name == positive; };
+                const auto same_body = [&](const Live::Held& held) {
+                    return same_name(held) && (zero || std::ranges::equal(held.request.arguments(), pending.request.arguments()));
+                };
+                if ((*result)->stage == Core::Stage::Succeeded) {
+                    if (name.front() == '+') {
+                        if (!std::ranges::any_of(live_->active, same_body))
+                            live_->active.push_back({pending.request, pending.source});
+                    } else {
+                        const bool clear = zero || (sourced && !pending.source);
+                        std::erase_if(live_->active, [&](const auto& held) { return clear ? same_name(held) : same_body(held); });
+                    }
+                } else if (name.front() == '+') {
+                    std::erase_if(live_->held, [&](const auto& held) {
+                        return same_name(held) && (zero || (held.source == pending.source && same_body(held))) &&
+                               !std::ranges::any_of(live_->active, [&](const auto& active) {
+                                   return active.request.same_body(held.request);
+                               });
+                    });
+                }
+            }
+            if ((*result)->stage != Core::Stage::Succeeded) {
+                write("] " + display_text(pending.line) + "\n[" + std::string{stage_name((*result)->stage)} + "]\n");
+                if ((*result)->failure.code != Core::Code::None)
+                    refuse({}, (*result)->failure);
+            } else if (!pending.request.descriptor().name.starts_with('+') && !pending.request.descriptor().name.starts_with('-')) {
+                std::string value;
+                static_cast<void>(value_text(value, (*result)->value, pending.request.descriptor().result, Core::max_output));
+                write(value + '\n');
+            }
         }
-        refresh();
+        std::erase_if(live_->stream, [&](const auto& pending) {
+            if (live_->close_requested && !pending.cleanup)
+                return true;
+            if (pending.retained) {
+                const auto result = client_->session().lookup(pending.retained);
+                return !result || Core::terminal((*result)->stage);
+            }
+            if (!pending.session)
+                return true;
+            const auto result = pending.session->lookup(1);
+            return !result || Core::terminal((*result)->stage);
+        });
     }
-    void Model::close() noexcept {
+
+    void Model::pump() {
+        if (live_->pumping) {
+            refuse({}, {Core::Code::Reentrant});
+            return;
+        }
+        live_->pumping = true;
+        try {
+            if (!closed_) {
+                pump_stream();
+                if (!live_->close_requested) {
+                    std::array<std::uint64_t, Core::max_requests> retained{};
+                    std::ranges::transform(entries_, retained.begin(), &Entry::id);
+                    const auto pumped = client_->session().pump_remaining(std::span{retained}.first(entries_.size()));
+                    if (!pumped)
+                        refuse({}, pumped.error());
+                }
+            }
+            refresh();
+        } catch (...) {
+            live_->pumping = false;
+            throw;
+        }
+        live_->pumping = false;
+        if (live_->close_requested)
+            close();
+        else if (live_->release_requested) {
+            live_->release_requested = false;
+            release_bindings();
+        }
+    }
+
+    void Model::binding_events() {
+        auto events = std::move(live_->events);
+        live_->events.clear();
+        for (const auto& event : events) {
+            if (event.released) {
+                const auto found = live_->releases.find(event.source);
+                if (found == live_->releases.end())
+                    continue;
+                auto lines = std::move(found->second);
+                live_->releases.erase(found);
+                // Release aliases were resolved at press, so redefining/removing
+                // an alias while held cannot replace its pending cleanup.
+                for (const auto& line : lines) {
+                    const auto result = live_->buffer.run(
+                        line,
+                        [&](std::string_view leaf) -> Core::Checked<void> {
+                            if (execute(leaf, true, event.source, true))
+                                return {};
+                            return std::unexpected(failure_.value_or(Core::Failure{Core::Code::Owner}));
+                        },
+                        [&](std::string_view name) {
+                            return (name != "alias" && name != "unalias" && name != "unaliasall") || reserved(name);
+                        },
+                        [&](std::string_view output) { write(std::string{output}); }
+                    );
+                    if (!result)
+                        refuse(line, result.error());
+                }
+            } else {
+                if (event.command.starts_with('+')) {
+                    auto negative = event.command;
+                    negative.front() = '-';
+                    auto lines = live_->buffer.expand(negative, [&](std::string_view name) { return reserved(name); });
+                    if (!lines) {
+                        refuse(event.command, lines.error());
+                        continue;
+                    }
+                    live_->releases[event.source] = std::move(*lines);
+                }
+                static_cast<void>(run(event.command, true, event.source));
+            }
+        }
+    }
+
+    bool Model::toggle_command(std::string_view command) const {
+        const auto expanded = live_->buffer.expand(command, [&](std::string_view name) { return reserved(name); });
+        if (!expanded || expanded->size() != 1)
+            return false;
+        auto name = std::string{trimmed(expanded->front())};
+        if (client_->registry().registered(name) || client_->registry().registered("toggleconsole"))
+            return false;
+        std::ranges::transform(name, name.begin(), [](unsigned char byte) { return byte >= 'A' && byte <= 'Z' ? byte + 'a' - 'A' : byte; });
+        return name == "toggleconsole";
+    }
+
+    void Model::configure_toggle(std::optional<CE::Input::KeyboardKey> key) {
+        if (live_->configured)
+            return;
+        if (!key) {
+            live_->configured = true;
+            return;
+        }
+        const auto name = Bindings::key_name(*key);
+        if (name.empty())
+            throw std::invalid_argument("Console toggle requires a known physical key");
+        if (!live_->cleared && !live_->touched.contains(name)) {
+            const auto result = live_->bindings.bind(name, "toggleconsole");
+            if (!result)
+                throw std::runtime_error("Cannot install the console toggle binding");
+        }
+        live_->configured = true;
+    }
+
+    std::vector<std::uint64_t>
+    Model::prepare_bindings(std::span<const CE::Input::Events::Record> records, bool admitted, bool console_selected) {
+        if (closed_)
+            return {};
+        if (live_->pumping || live_->prepared)
+            throw std::logic_error("Console binding preparation cannot be reentered");
+        if (console_selected && !live_->console_lane)
+            release_bindings();
+        live_->console_lane = console_selected;
+        live_->prepared = true;
+        live_->prepared_blocked = std::ranges::any_of(records, [](const auto& record) { return !record.to_gameplay; });
+        live_->prepared_events.clear();
+        live_->retired.clear();
+        struct Reset {
+            Live& live;
+            bool complete = false;
+            ~Reset() {
+                if (!complete) {
+                    live.prepared = false;
+                    live.prepared_events.clear();
+                }
+            }
+        } reset{*live_};
+        std::vector<std::uint64_t> toggles;
+        const auto collect = [&](std::span<const CE::Input::Events::Record> batch, std::uint64_t sequence) {
+            auto events = live_->bindings.handle(batch, (admitted || console_selected) && accepting());
+            for (auto& event : events) {
+                const bool toggle = !event.released && toggle_command(event.command);
+                if (toggle)
+                    toggles.push_back(sequence);
+                live_->prepared_events.push_back({std::move(event), toggle});
+            }
+        };
+        if (records.empty())
+            collect({}, 0);
+        for (auto record : records) {
+            // Discover console shortcuts before toolkit delivery even when another
+            // focus owner suppresses gameplay. Commit still honors that veto.
+            record.to_gameplay = true;
+            collect(std::span{&record, 1}, record.sequence);
+        }
+        reset.complete = true;
+        return toggles;
+    }
+
+    void Model::handle_bindings(std::span<const CE::Input::Events::Record> records, bool admitted, bool console_selected) {
         if (closed_)
             return;
+        if (live_->pumping) {
+            refuse({}, {Core::Code::Reentrant});
+            return;
+        }
+        const auto first = live_->stream.size();
+        const auto toggles = live_->toggles;
+        bool routed_toggle = false, blocked = false;
+        if (live_->prepared) {
+            blocked = live_->prepared_blocked;
+            auto events = std::move(live_->prepared_events);
+            live_->prepared_events.clear();
+            live_->prepared = false;
+            routed_toggle = std::ranges::any_of(events, &Live::Prepared::routed_toggle);
+            for (auto& prepared : events) {
+                if (prepared.event.released || (admitted && !blocked && !routed_toggle && !live_->retired.contains(prepared.event.source)))
+                    live_->events.push_back(std::move(prepared.event));
+            }
+            live_->retired.clear();
+        } else {
+            if (console_selected && !live_->console_lane)
+                release_bindings();
+            live_->console_lane = console_selected;
+            std::vector<CE::Input::Events::Record> console_records;
+            if (console_selected) {
+                console_records.assign(records.begin(), records.end());
+                for (auto& record : console_records)
+                    record.to_gameplay = true;
+                records = console_records;
+            }
+            auto events = live_->bindings.handle(records, (admitted || console_selected) && accepting());
+            for (auto& event : events)
+                if (event.released || admitted || (console_selected && toggle_command(event.command)))
+                    live_->events.push_back(std::move(event));
+        }
+        binding_events();
+        if (blocked || routed_toggle || toggles != live_->toggles) {
+            // A console transition vetoes the complete binding batch, including
+            // gameplay commands encountered before its toggle.
+            if (first < live_->stream.size())
+                live_->stream.erase(
+                    std::remove_if(
+                        live_->stream.begin() + static_cast<std::ptrdiff_t>(first), live_->stream.end(),
+                        [](const auto& command) { return !command.cleanup; }
+                    ),
+                    live_->stream.end()
+                );
+            release_bindings();
+        } else if (!admitted && !console_selected)
+            release_bindings();
+    }
+
+    void Model::release_held(bool all) {
+        std::set<std::string> zero_argument;
+        auto candidates = live_->held;
+        for (const auto& active : live_->active)
+            if (!std::ranges::any_of(candidates, [&](const auto& held) { return held.request.same_body(active.request); }))
+                candidates.push_back(active);
+        for (const auto& held : candidates) {
+            if (!all && !held.source)
+                continue;
+            if (held.request.arguments().empty()) {
+                const auto& positive = held.request.descriptor().name;
+                if ((!all &&
+                     std::ranges::any_of(
+                         live_->held, [&](const auto& other) { return !other.source && other.request.descriptor().name == positive; }
+                     )) ||
+                    !zero_argument.insert(positive).second)
+                    continue;
+            }
+            auto negative = held.request.descriptor().name;
+            negative.front() = '-';
+            std::vector<Core::Value> arguments{held.request.arguments().begin(), held.request.arguments().end()};
+            auto request = client_->registry().bind(negative, std::move(arguments), client_->context());
+            if (request && request->descriptor().timing == Core::Timing::OwnerImmediate &&
+                !std::ranges::any_of(live_->stream, [&](const auto& pending) { return pending.request.same_body(*request); }))
+                live_->stream.push_back({std::move(*request), negative, true, held.source, 0, {}});
+        }
+        std::erase_if(live_->held, [&](const auto& held) { return all || held.source; });
+    }
+
+    void Model::release_bindings() {
+        if (closed_)
+            return;
+        if (live_->pumping) {
+            live_->release_requested = true;
+            return;
+        }
+        auto events = live_->bindings.release();
+        if (live_->prepared)
+            for (const auto& event : events)
+                live_->retired.insert(event.source);
+        live_->events.insert(live_->events.end(), std::make_move_iterator(events.begin()), std::make_move_iterator(events.end()));
+        binding_events();
+        release_held(false);
+    }
+
+    std::uint64_t Model::console_toggles() const noexcept {
+        return live_->toggles;
+    }
+
+    std::string Model::configuration() const {
+        return "unbindall\nunaliasall\n" + live_->buffer.export_aliases() + live_->bindings.export_bindings();
+    }
+
+    bool Model::restore_configuration(std::string_view text) {
+        if (!accepting() || live_->pumping) {
+            refuse({}, {live_->pumping ? Core::Code::Reentrant : Core::Code::Expired});
+            return false;
+        }
+        // A serialized table can grow when quotes/backslashes are escaped.
+        constexpr std::size_t limit = 2 * (Core::CommandBuffer::alias_bytes + 128 * 4096) + 32768;
+        if (text.size() > limit || !Core::valid_utf8(text)) {
+            refuse({}, {text.size() > limit ? Core::Code::Limit : Core::Code::Encoding});
+            return false;
+        }
+        // Replay definitions only; reject command invocations from loaded text.
+        std::vector<std::string> lines;
+        while (!text.empty()) {
+            const auto end = text.find('\n');
+            const auto line = text.substr(0, end);
+            const auto parts = Core::split_commands(line);
+            if (!parts) {
+                refuse(line, parts.error());
+                return false;
+            }
+            for (const auto& part : *parts) {
+                if (part.text.empty())
+                    continue;
+                const auto tokens = Core::command_tokens(part.text);
+                if (!tokens || tokens->empty()) {
+                    refuse(line, tokens ? Core::Failure{Core::Code::Syntax} : tokens.error());
+                    return false;
+                }
+                const auto& name = tokens->front();
+                if ((name != "bind" && name != "alias" && name != "unbindall" && name != "unaliasall") ||
+                    client_->registry().registered(name)) {
+                    refuse(line, {Core::Code::Unsupported});
+                    return false;
+                }
+                lines.push_back(part.text);
+            }
+            if (end == std::string_view::npos)
+                break;
+            text.remove_prefix(end + 1);
+        }
+        for (const auto& line : lines)
+            if (!run(line, true))
+                return false;
+        return true;
+    }
+
+    void Model::close() noexcept {
+        if (closed_ || live_->closing)
+            return;
+        if (live_->pumping) {
+            live_->close_requested = true;
+            return;
+        }
+        live_->closing = true;
+        live_->close_requested = false;
+        live_->prepared = false;
+        live_->prepared_events.clear();
+        live_->retired.clear();
+        try {
+            // Cancel unexecuted presses before flushing held releases.
+            std::erase_if(live_->stream, [](const auto& pending) { return !pending.cleanup; });
+            release_bindings();
+            release_held(true);
+            live_->pumping = true;
+            pump_stream();
+            live_->pumping = false;
+        } catch (...) {
+            live_->pumping = false;
+        }
+        live_->stream.clear();
         closed_ = true;
         client_->close();
     }
@@ -446,47 +1105,83 @@ namespace CE::Tools::Console::Presentation {
             refuse(line, *failure);
             return {};
         }
-        const auto command_line = trimmed(line);
-        const auto separator = command_line.find_first_of(" \t");
-        const auto command = command_line.substr(0, separator);
-        const auto target = command_target(command);
-        if (command == "echo" && separator != std::string_view::npos) {
-            const auto descriptor = client_->registry().describe(target, client_->context());
-            if (!descriptor || (descriptor->arguments.size() == 1 && descriptor->arguments[0].schema.type == Core::Type::Text))
+        const auto slices = Core::split_commands(line, true);
+        if (!slices || slices->empty())
+            return {};
+        const auto& active = slices->back();
+        if (active.comment)
+            return {};
+        const auto parsed = Core::parse(active.text, true);
+        if (!parsed) {
+            const auto separator = active.text.find_first_of(" \t");
+            const auto name = std::string_view{active.text}.substr(0, separator);
+            if (parsed.error().code == Core::Code::Limit && (name == "bind" || name == "alias") && !client_->registry().registered(name))
                 return {};
-        }
-        std::string completion_line{line};
-        if (target != command && separator != std::string_view::npos)
-            completion_line.replace(static_cast<std::size_t>(command.data() - line.data()), command.size(), target);
-        auto completion = Core::complete(client_->registry(), client_->context(), completion_line);
-        if (!completion) {
-            const auto failure = target != command && separator != std::string_view::npos
-                ? original_failure(completion.error(), static_cast<std::size_t>(command.data() - line.data()), command.size(), target.size())
-                : completion.error();
+            auto failure = parsed.error();
+            failure.offset += active.offset;
             refuse(line, failure);
             return {};
         }
-        const auto parsed = Core::parse(line, true);
-        if (parsed && (parsed->tokens.empty() || (parsed->tokens.size() == 1 && !parsed->trailing_space))) {
-            const auto prefix = parsed->tokens.empty() ? std::string_view{} : std::string_view{parsed->tokens.front().text};
-            for (const auto& descriptor : commands()) {
-                if (descriptor.name.starts_with(prefix))
-                    completion->push_back(descriptor.name);
-            }
-        } else if (parsed && parsed->tokens.front().text == "help" &&
-                   !client_->registry().registered("help") &&
-                   ((parsed->tokens.size() == 1 && parsed->trailing_space) ||
-                    (parsed->tokens.size() == 2 && !parsed->trailing_space))) {
-            const auto prefix = parsed->tokens.size() == 1 ? std::string_view{} : std::string_view{parsed->tokens.back().text};
+        std::vector<std::string> completion;
+        const auto count = parsed->tokens.size();
+        const auto token = count ? std::string_view{parsed->tokens.front().text} : std::string_view{};
+        const auto current = count && !parsed->trailing_space ? std::string_view{parsed->tokens.back().text} : std::string_view{};
+        const auto argument = count ? count - (parsed->trailing_space ? 0 : 1) : 0;
+        const auto add_commands = [&](std::string_view prefix) {
             for (const auto& descriptor : commands())
                 if (descriptor.name.starts_with(prefix))
-                    completion->push_back(descriptor.name);
+                    completion.push_back(descriptor.name);
+        };
+        if (count == 0 || (count == 1 && !parsed->trailing_space))
+            add_commands(current);
+        else if (!client_->registry().registered(token) && (token == "help" || token == "alias" || token == "unalias") && argument == 1) {
+            if (token == "help")
+                add_commands(current);
+            else
+                for (const auto& alias : live_->buffer.aliases())
+                    if (alias.name.starts_with(current))
+                        completion.push_back(alias.name);
+        } else if (!client_->registry().registered(token) && (token == "bind" || token == "unbind") && argument == 1) {
+            auto prefix = std::string{current};
+            std::ranges::transform(prefix, prefix.begin(), [](unsigned char byte) {
+                return byte >= 'a' && byte <= 'z' ? byte - 'a' + 'A' : byte;
+            });
+            const auto separator = prefix.rfind('+');
+            const auto modifiers = separator == std::string::npos ? std::string{} : prefix.substr(0, separator + 1);
+            const auto suffix = separator == std::string::npos ? prefix : prefix.substr(separator + 1);
+            for (const auto& key : live_->bindings.keys())
+                if (key.starts_with(suffix))
+                    completion.push_back(modifiers + key);
+        } else if (!client_->registry().registered(token) && token == "bind" && argument == 2)
+            add_commands(current);
+        else if (!client_->registry().registered(command_target(token)) && builtin(token))
+            return {};
+        else {
+            const auto target = command_target(token);
+            if (token == "echo") {
+                const auto descriptor = client_->registry().describe(target, client_->context());
+                if (!descriptor || (descriptor->arguments.size() == 1 && descriptor->arguments[0].schema.type == Core::Type::Text))
+                    return {};
+            }
+            std::string translated = active.text;
+            if (target != token)
+                translated.replace(parsed->tokens.front().offset, token.size(), target);
+            auto candidates = Core::complete(client_->registry(), client_->context(), translated);
+            if (!candidates) {
+                auto failure = target != token
+                                   ? original_failure(candidates.error(), parsed->tokens.front().offset, token.size(), target.size())
+                                   : candidates.error();
+                failure.offset += active.offset;
+                refuse(line, failure);
+                return {};
+            }
+            completion = std::move(*candidates);
         }
-        std::ranges::sort(*completion);
-        completion->erase(std::unique(completion->begin(), completion->end()), completion->end());
+        std::ranges::sort(completion);
+        completion.erase(std::unique(completion.begin(), completion.end()), completion.end());
         std::vector<std::string> result;
         std::size_t bytes = 0;
-        for (const auto& candidate : *completion) {
+        for (const auto& candidate : completion) {
             if (result.size() == suggestion_count || bytes + candidate.size() > suggestion_bytes)
                 break;
             bytes += candidate.size();
@@ -504,13 +1199,17 @@ namespace CE::Tools::Console::Presentation {
 
     std::string Model::complete(std::string_view line, std::string_view candidate) {
         const auto candidates = suggestions(line);
-        const auto parsed = Core::parse(line, true);
-        if (!parsed || std::ranges::find(candidates, candidate) == candidates.end())
+        const auto slices = Core::split_commands(line, true);
+        if (!slices || slices->empty() || std::ranges::find(candidates, candidate) == candidates.end())
             return std::string{line.substr(0, prefix_size(line, command_bytes))};
+        const auto& active = slices->back();
+        const auto parsed = Core::parse(active.text, true);
+        if (!parsed)
+            return std::string{line};
         std::string completed{line};
         if (!parsed->tokens.empty() && !parsed->trailing_space) {
             const auto& token = parsed->tokens.back();
-            completed.resize(token.offset);
+            completed.resize(active.offset + token.offset);
             if (token.equals)
                 completed += token.text.substr(0, *token.equals + 1);
         }
