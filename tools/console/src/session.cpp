@@ -31,44 +31,70 @@ namespace CE::Tools::Console {
         for (const auto& entry : entries_) if (entry.id == id) return &result(entry);
         return std::unexpected(Failure{context_.live() ? Code::Arguments : Code::Expired});
     }
-    Checked<void> Session::pump() noexcept {
-        if (pumping_) return std::unexpected(Failure{Code::Reentrant});
-        pumping_ = true;
-        for (auto& entry : entries_) {
-            if (terminal(result(entry).stage)) continue;
-            if (!entry.work) {
-                if (!context_.live() || !entry.request.entry_->active || !accepting_) {
-                    entry.queued.stage = Stage::Cancelled;
-                    entry.queued.failure = {context_.live() ? Code::Unregistered : Code::Expired};
-                    continue;
-                }
-                try {
-                    entry.work = entry.request.entry_->handler(context_, entry.request.arguments_);
-                    if (!entry.work) {
-                        entry.queued.stage = Stage::Failed;
-                        entry.queued.failure = {Code::Owner};
-                        continue;
-                    }
-                } catch (const std::bad_alloc&) {
-                    entry.queued.stage = Stage::Failed; entry.queued.failure = {Code::Allocation}; continue;
-                } catch (...) {
-                    entry.queued.stage = Stage::Failed; entry.queued.failure = {Code::Owner}; continue;
-                }
+    void Session::step(Entry& entry) noexcept {
+        if (terminal(result(entry).stage))
+            return;
+        if (!entry.work) {
+            if (!context_.live() || !entry.request.entry_->active || !accepting_) {
+                entry.queued.stage = Stage::Cancelled;
+                entry.queued.failure = {context_.live() ? Code::Unregistered : Code::Expired};
+                return;
             }
-            entry.work->step();
-            if (entry.work->result.stage == Stage::Pending || entry.work->result.stage == Stage::Succeeded ||
-                entry.work->result.stage == Stage::Refused) {
-                const auto checked = validate(entry.work->result.value, entry.request.descriptor().result, context_);
-                if (!checked) {
-                    entry.work->close();
-                    entry.work->result.stage = Stage::Failed;
-                    entry.work->result.failure = checked.error();
+            try {
+                entry.work = entry.request.entry_->handler(context_, entry.request.arguments_);
+                if (!entry.work) {
+                    entry.queued.stage = Stage::Failed;
+                    entry.queued.failure = {Code::Owner};
+                    return;
                 }
+            } catch (const std::bad_alloc&) {
+                entry.queued.stage = Stage::Failed;
+                entry.queued.failure = {Code::Allocation};
+                return;
+            } catch (...) {
+                entry.queued.stage = Stage::Failed;
+                entry.queued.failure = {Code::Owner};
+                return;
             }
         }
+        entry.work->step();
+        if (entry.work->result.stage == Stage::Pending || entry.work->result.stage == Stage::Succeeded ||
+            entry.work->result.stage == Stage::Refused) {
+            const auto checked = validate(entry.work->result.value, entry.request.descriptor().result, context_);
+            if (!checked) {
+                entry.work->close();
+                entry.work->result.stage = Stage::Failed;
+                entry.work->result.failure = checked.error();
+            }
+        }
+    }
+    Checked<void> Session::pump_request(std::uint64_t id) noexcept {
+        if (pumping_)
+            return std::unexpected(Failure{Code::Reentrant});
+        const auto entry = std::ranges::find(entries_, id, &Entry::id);
+        if (entry == entries_.end())
+            return std::unexpected(Failure{context_.live() ? Code::Arguments : Code::Expired});
+        pumping_ = true;
+        step(*entry);
         pumping_ = false;
-        if (!accepting_) close();
+        if (!accepting_)
+            close();
         return {};
+    }
+    Checked<void> Session::pump_remaining(std::span<const std::uint64_t> excluded) noexcept {
+        if (pumping_)
+            return std::unexpected(Failure{Code::Reentrant});
+        pumping_ = true;
+        for (auto& entry : entries_)
+            if (std::ranges::find(excluded, entry.id) == excluded.end())
+                step(entry);
+        pumping_ = false;
+        if (!accepting_)
+            close();
+        return {};
+    }
+    Checked<void> Session::pump() noexcept {
+        return pump_remaining({});
     }
     void Session::close() noexcept {
         accepting_ = false;

@@ -5,6 +5,8 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <vector>
 #include <utility>
@@ -41,6 +43,10 @@ namespace CE::Tools::Console::Presentation {
         CE_CONSOLE_API void open();
         CE_CONSOLE_API void hide();
         CE_CONSOLE_API void update();
+        CE_CONSOLE_API void configure_toggle(std::optional<CE::Input::KeyboardKey> key);
+        CE_CONSOLE_API std::vector<std::uint64_t> prepare_bindings(std::span<const CE::Input::Events::Record> records, bool admitted);
+        CE_CONSOLE_API void handle_bindings(std::span<const CE::Input::Events::Record> records, bool admitted);
+        CE_CONSOLE_API void release_bindings();
         CE_CONSOLE_API void select_input(bool selected) noexcept;
         CE_CONSOLE_API bool visible() const noexcept;
         CE_CONSOLE_API bool inside(const CE::Input::Events::Pointer& position) const;

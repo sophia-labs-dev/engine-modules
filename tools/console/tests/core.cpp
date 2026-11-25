@@ -44,6 +44,64 @@ namespace CE::Tools::Console {
         EXPECT_EQ(std::get<std::string>((*session.lookup(1))->value.data), "caf\xc3\xa9 and \"quotes\"");
         EXPECT_EQ(entered, 1u);
     }
+    TEST(ConsoleCore, ButtonPrefixesOnlyApplyToCommandNames) {
+        Authority authority;
+        const auto context = authority.issue(1);
+        Registry registry;
+        std::vector<Registration> registrations;
+        for (const auto* name : {"+held", "-held", "normal-command", "--legacy"}) {
+            auto descriptor = echo_descriptor();
+            descriptor.name = name;
+            auto installed = registry.add<std::string>(std::move(descriptor), [](const Context&, std::string text) {
+                return std::make_shared<Echo>(std::move(text));
+            });
+            ASSERT_TRUE(installed) << name;
+            registrations.push_back(std::move(*installed));
+            EXPECT_TRUE(bind_text(registry, context, std::string{name} + " value"));
+        }
+        for (const auto& name : {std::string{"+"}, std::string{"-"}, std::string{"++held"},
+                                std::string{"held+"}, "+" + std::string(64, 'x')}) {
+            auto descriptor = echo_descriptor();
+            descriptor.name = name;
+            const auto installed = registry.add<std::string>(std::move(descriptor), [](const Context&, std::string text) {
+                return std::make_shared<Echo>(std::move(text));
+            });
+            ASSERT_FALSE(installed) << name;
+            EXPECT_EQ(installed.error().code, Code::Schema);
+        }
+        auto descriptor = echo_descriptor();
+        descriptor.domain = "+domain";
+        auto invalid_domain = registry.add<std::string>(descriptor, [](const Context&, std::string text) {
+            return std::make_shared<Echo>(std::move(text));
+        });
+        ASSERT_FALSE(invalid_domain);
+        EXPECT_EQ(invalid_domain.error().code, Code::Schema);
+        descriptor = echo_descriptor();
+        descriptor.arguments[0].name = "+argument";
+        const auto invalid_argument = registry.add<std::string>(descriptor, [](const Context&, std::string text) {
+            return std::make_shared<Echo>(std::move(text));
+        });
+        ASSERT_FALSE(invalid_argument);
+        EXPECT_EQ(invalid_argument.error().code, Code::Schema);
+        auto scalar = primitive(Type::Scalar);
+        scalar.unit = "+ms";
+        EXPECT_FALSE(validate_schema(scalar));
+        auto choice = primitive(Type::Enumeration);
+        choice.choices = {"+choice"};
+        EXPECT_FALSE(validate_schema(choice));
+        auto handle = primitive(Type::Handle);
+        handle.domain = "+actor";
+        EXPECT_FALSE(validate_schema(handle));
+        auto record = primitive(Type::Record);
+        record.fields = {"+field"};
+        record.children = {primitive(Type::Text)};
+        EXPECT_FALSE(validate_schema(record));
+        EXPECT_FALSE(authority.mint("+actor"));
+        auto actor = authority.mint("actor");
+        ASSERT_TRUE(actor);
+        auto mutable_context = context;
+        EXPECT_FALSE(authority.alias(mutable_context, "+actor", *actor));
+    }
     TEST(ConsoleCore, StrictLexerBoundsAndSpans) {
         EXPECT_FALSE(parse("echo \"unfinished"));
         auto partial = parse("echo \"unfinished", true);

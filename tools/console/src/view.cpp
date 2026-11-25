@@ -30,6 +30,7 @@ namespace CE::Tools::Console::Presentation {
         std::vector<std::string> matches;
         int selected_match = -1;
         std::uint64_t activity = 0;
+        std::uint64_t console_toggles = 0;
         bool scroll_to_latest = false, scroll_candidate = false, suggestions_dirty = false;
         bool visible = false, changing = false;
         bool input_selected = true;
@@ -47,7 +48,7 @@ namespace CE::Tools::Console::Presentation {
         }
 
         State(CE::UI::RmlUi::Session& selected, Model& controller, ViewOptions configured)
-            : session(selected), model(controller), options(std::move(configured)) {
+            : session(selected), model(controller), options(std::move(configured)), console_toggles(controller.console_toggles()) {
             document = session.context().LoadDocumentFromMemory(Rml::String{options.document.empty() ? std::string{default_document} : options.document});
             if (!document)
                 throw std::runtime_error("Cannot load the embedded developer console");
@@ -337,7 +338,28 @@ namespace CE::Tools::Console::Presentation {
         state.suggestions();
     }
     void View::hide() { state_->hide(); }
-    void View::update() { state_->refresh(); }
+    void View::update() {
+        auto& state = *state_;
+        const auto toggles = state.model.console_toggles();
+        const bool changed = ((toggles ^ state.console_toggles) & 1) != 0;
+        state.console_toggles = toggles;
+        if (changed) {
+            if (state.visible)
+                hide();
+            else
+                open();
+        }
+        state.refresh();
+    }
+    void View::handle_bindings(std::span<const CE::Input::Events::Record> records, bool admitted) {
+        state_->model.handle_bindings(records, admitted, state_->visible && state_->session.owns_keyboard_focus());
+        update();
+    }
+    void View::configure_toggle(std::optional<CE::Input::KeyboardKey> key) { state_->model.configure_toggle(key); }
+    std::vector<std::uint64_t> View::prepare_bindings(std::span<const CE::Input::Events::Record> records, bool admitted) {
+        return state_->model.prepare_bindings(records, admitted, admitted && state_->visible && state_->session.owns_keyboard_focus());
+    }
+    void View::release_bindings() { state_->model.release_bindings(); }
     bool View::visible() const noexcept { return state_->visible; }
     std::uint64_t View::activity() const noexcept { return state_->activity; }
     bool View::inside(const CE::Input::Events::Pointer& position) const {
