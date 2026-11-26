@@ -3,12 +3,16 @@
 #include <cheryl/tools/console/view.h>
 #include <text/font-service.h>
 #include <ui/rmlui/session.h>
+#include <internals/exceptions.h>
 
 #include <RmlUi/Core/ElementDocument.h>
+#include <RmlUi/Core/ElementText.h>
 #include <RmlUi/Core/Elements/ElementFormControlInput.h>
 #include <RmlUi/Core/Elements/ElementFormControlTextArea.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <initializer_list>
 #include <exception>
 #include <stdexcept>
@@ -122,6 +126,43 @@ namespace CE::Tools::Console {
                 return send({key(identity, press, modifiers), key(identity, release)});
             }
         };
+
+        std::vector<Rml::ElementText*> text_layers(Rml::Element& output) {
+            std::vector<Rml::ElementText*> result;
+            for (int index = 0; index < output.GetNumChildren(true); ++index)
+                if (auto* text = dynamic_cast<Rml::ElementText*>(output.GetChild(index)))
+                    result.push_back(text);
+            return result;
+        }
+
+        void expect_native_positions(const std::vector<Rml::ElementText*>& layers) {
+            ASSERT_EQ(layers.size(), 8u);
+            const auto& native = layers.front()->GetLines();
+            std::size_t copied = 0;
+            for (std::size_t index = 1; index + 1 < layers.size(); ++index) {
+                EXPECT_EQ(layers[index]->GetRelativeOffset(Rml::BoxArea::Border), layers.front()->GetRelativeOffset(Rml::BoxArea::Border));
+                for (const auto& line : layers[index]->GetLines()) {
+                    EXPECT_EQ(
+                        std::count_if(
+                            native.begin(), native.end(),
+                            [&](const auto& original) { return original.text == line.text && original.position == line.position; }
+                        ),
+                        1
+                    );
+                    ++copied;
+                }
+            }
+            EXPECT_EQ(copied, native.size());
+        }
+    }
+
+    TEST(ConsoleInput, ViewRejectsClosedSession) {
+        Source source;
+        CE::Text::FontService fonts;
+        CE::UI::RmlUi::Session session(source, fonts, 7);
+        Presentation::Model model{std::make_shared<Connection>()};
+        session.close_after_quiescence();
+        EXPECT_THROW(static_cast<void>(Presentation::View(session, model)), CE::Exceptions::failed_operation);
     }
 
     TEST(ConsoleInput, DefaultShiftRepeatReleaseAndUnrelatedText) {
@@ -382,6 +423,119 @@ namespace CE::Tools::Console {
         EXPECT_EQ(fixture.field().GetValue(), exact);
         EXPECT_EQ(fixture.field().GetValue().size(), Presentation::Model::command_bytes);
         EXPECT_TRUE(fixture.model.history().empty());
+    }
+
+    TEST(ConsoleInput, LogColorsRenderOnFirstFrame) {
+        Fixture fixture;
+        fixture.view.open();
+        auto& output = fixture.output();
+        const std::string text =
+            "] echo <literal> & output\nError: bad command\n[warn] delayed\n[debug] detail\n[succeeded]\nordinary output";
+        output.SetValue(text);
+        const auto scene = fixture.session.record();
+        const auto layers = text_layers(output);
+        ASSERT_EQ(layers.size(), 8u);
+        EXPECT_EQ(layers.front()->GetText(), text);
+        EXPECT_EQ(output.GetValue(), text);
+        expect_native_positions(layers);
+
+        const std::array cases = {
+            std::pair{Rml::Colourb{125, 207, 255}, "] echo <literal> & output"},
+            std::pair{Rml::Colourb{255, 139, 139}, "Error: bad command"},
+            std::pair{Rml::Colourb{242, 207, 131}, "[warn] delayed"},
+            std::pair{Rml::Colourb{152, 167, 187}, "[debug] detail"},
+            std::pair{Rml::Colourb{159, 227, 180}, "[succeeded]"},
+            std::pair{Rml::Colourb{220, 227, 235}, "ordinary output"}
+        };
+        for (const auto& [color, line] : cases) {
+            const auto found = std::find_if(layers.begin() + 1, layers.end() - 1, [&](auto* layer) {
+                return layer->template GetProperty<Rml::Colourb>("color") == color;
+            });
+            ASSERT_NE(found, layers.end() - 1);
+            EXPECT_TRUE(std::any_of((*found)->GetLines().begin(), (*found)->GetLines().end(), [&](const auto& rendered) {
+                return std::string_view{rendered.text}.starts_with(line);
+            }));
+            EXPECT_TRUE(std::any_of(scene.draws().begin(), scene.draws().end(), [&](const auto& draw) {
+                return draw.texture && std::any_of(draw.vertices.begin(), draw.vertices.end(), [&](const auto& vertex) {
+                           return vertex.r == color.red / 255.0f && vertex.g == color.green / 255.0f && vertex.b == color.blue / 255.0f;
+                       });
+            }));
+        }
+    }
+
+    TEST(ConsoleInput, LogSelectionKeepsRepeatedTextColors) {
+        Fixture fixture;
+        fixture.view.open();
+        auto& output = fixture.output();
+        const std::string text = "Error: repeat\n[warn] repeat\n] repeat\nrepeat";
+        output.SetValue(text);
+        ASSERT_TRUE(output.Focus());
+        output.SetSelectionRange(0, 21);
+        static_cast<void>(fixture.session.record());
+        const auto layers = text_layers(output);
+        ASSERT_EQ(layers.size(), 8u);
+        EXPECT_EQ(selection(output), "Error: repeat\n[warn] ");
+        expect_native_positions(layers);
+        const std::array cases = {
+            std::pair{Rml::Colourb{242, 207, 131}, "repeat\n"}, std::pair{Rml::Colourb{125, 207, 255}, "] repeat\n"},
+            std::pair{Rml::Colourb{220, 227, 235}, "repeat"}
+        };
+        for (const auto& [color, line] : cases) {
+            const auto found = std::find_if(layers.begin() + 1, layers.end() - 1, [&](auto* layer) {
+                return layer->template GetProperty<Rml::Colourb>("color") == color;
+            });
+            ASSERT_NE(found, layers.end() - 1);
+            ASSERT_EQ((*found)->GetLines().size(), 1u);
+            EXPECT_EQ((*found)->GetLines().front().text, line);
+        }
+    }
+
+    TEST(ConsoleInput, LogWrappedColorsPreserveSelection) {
+        Clipboard clipboard;
+        Fixture fixture({}, {}, clipboard.options());
+        EXPECT_FALSE(fixture.send({key(KeyboardKey::GraveAccent), key(KeyboardKey::GraveAccent, release)}));
+        auto& output = fixture.output();
+        output.SetProperty("width", "240px");
+        std::string text = "Error: ";
+        for (unsigned index = 0; index < 30; ++index)
+            text += "repeat caf\xc3\xa9 ";
+        output.SetValue(text);
+        static_cast<void>(fixture.session.record());
+        const auto layers = text_layers(output);
+        ASSERT_EQ(layers.size(), 8u);
+        ASSERT_GT(layers.front()->GetLines().size(), 3u);
+        const auto red = std::find_if(layers.begin() + 1, layers.end() - 1, [](auto* layer) {
+            return layer->template GetProperty<Rml::Colourb>("color") == Rml::Colourb{255, 139, 139};
+        });
+        ASSERT_NE(red, layers.end() - 1);
+        EXPECT_EQ((*red)->GetLines().size(), layers.front()->GetLines().size());
+        expect_native_positions(layers);
+
+        ASSERT_TRUE(output.Focus());
+        output.SetSelectionRange(9, 34);
+        const auto selected = selection(output);
+        ASSERT_FALSE(selected.empty());
+        static_cast<void>(fixture.session.record());
+        EXPECT_FALSE(layers.back()->GetLines().empty());
+        EXPECT_EQ((*red)->GetLines().size(), layers.front()->GetLines().size());
+        expect_native_positions(layers);
+        EXPECT_FALSE(fixture.shortcut(KeyboardKey::C));
+        EXPECT_EQ(clipboard.text, selected);
+        EXPECT_EQ(selection(output), selected);
+
+        output.SetProperty("width", "360px");
+        static_cast<void>(fixture.session.record());
+        expect_native_positions(layers);
+        EXPECT_EQ((*red)->GetLines().size(), layers.front()->GetLines().size());
+        EXPECT_EQ(selection(output), selected);
+        output.Select();
+        static_cast<void>(fixture.session.record());
+        EXPECT_TRUE(layers.front()->GetLines().empty());
+        for (auto iterator = layers.begin() + 1; iterator != layers.end() - 1; ++iterator)
+            EXPECT_TRUE((*iterator)->GetLines().empty());
+        EXPECT_EQ(selection(output), text);
+        EXPECT_FALSE(fixture.shortcut(KeyboardKey::C));
+        EXPECT_EQ(clipboard.text, text);
     }
 
     TEST(ConsoleInput, LogMouseSelectionRetainsFocusAndCopiesText) {

@@ -1,6 +1,7 @@
 #include <cheryl/tools/console/view.h>
 #include <cheryl/tools/console/model.h>
 #include "console-document.h"
+#include "console-output.h"
 
 #include <ui/rmlui/session.h>
 #include <stdexcept>
@@ -54,7 +55,9 @@ namespace CE::Tools::Console::Presentation {
 
         State(CE::UI::RmlUi::Session& selected, Model& controller, ViewOptions configured)
             : session(selected), model(controller), options(std::move(configured)), console_toggles(controller.console_toggles()) {
-            document = session.context().LoadDocumentFromMemory(Rml::String{options.document.empty() ? std::string{default_document} : options.document});
+            auto& context = session.context();
+            register_console_output();
+            document = context.LoadDocumentFromMemory(Rml::String{options.document.empty() ? std::string{default_document} : options.document});
             if (!document)
                 throw std::runtime_error("Cannot load the embedded developer console");
             try {
@@ -202,12 +205,7 @@ namespace CE::Tools::Console::Presentation {
             while (!text.empty()) {
                 const auto newline = text.find('\n');
                 const auto line = text.substr(0, newline);
-                if (line.starts_with("Error:") || line == "[failed]" || line == "[refused]" || line == "[cancelled]")
-                    markup += "<span class=\"console-error\">" + escaped(line) + "</span>";
-                else if (line.starts_with("] "))
-                    markup += "<span class=\"console-command-line\">" + escaped(line) + "</span>";
-                else
-                    markup += escaped(line);
+                markup += "<span class=\"" + std::string{tone_class(line_tone(line))} + "\">" + escaped(line) + "</span>";
                 if (newline == std::string_view::npos)
                     break;
                 markup += '\n';
