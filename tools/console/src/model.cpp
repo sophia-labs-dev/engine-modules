@@ -924,6 +924,8 @@ namespace CE::Tools::Console::Presentation {
             refuse({}, {Core::Code::Reentrant});
             return;
         }
+        if (!closed_ && !client_->context().live())
+            close();
         live_->pumping = true;
         try {
             if (!closed_) {

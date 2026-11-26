@@ -1,4 +1,6 @@
 #include <cheryl/tools/console/runtime/settings.h>
+#include <cheryl/tools/console/runtime/service.h>
+#include <cheryl/tools/console/setting.h>
 #include <cheryl/tools/console/parser.h>
 #include <cheryl/tools/console/session.h>
 
@@ -13,6 +15,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -172,7 +175,7 @@ namespace CE::Tools::Console {
                 EXPECT_TRUE(submitted) << line;
                 if (!submitted)
                     return {Stage::Failed, submitted.error(), {}};
-                EXPECT_TRUE(session.pump_request(id));
+                EXPECT_TRUE(session.pump());
                 const auto result = session.lookup(id);
                 EXPECT_TRUE(result);
                 return result ? **result : Result{Stage::Failed, {Code::Owner}, {}};
@@ -185,7 +188,7 @@ namespace CE::Tools::Console {
                 }
                 const auto id = next++;
                 ASSERT_TRUE(session.submit(id, *request)) << line;
-                ASSERT_TRUE(session.pump_request(id));
+                ASSERT_TRUE(session.pump());
                 const auto result = session.lookup(id);
                 ASSERT_TRUE(result);
                 EXPECT_EQ((*result)->stage, Stage::Refused) << line;
@@ -218,9 +221,9 @@ namespace CE::Tools::Console {
         const auto previous = settings.snapshot();
         ASSERT_TRUE(console.session.submit(20, *typed));
         EXPECT_EQ(settings.snapshot().frame_pacing_revision, previous.frame_pacing_revision);
-        ASSERT_TRUE(console.session.pump_request(20));
+        ASSERT_TRUE(console.session.pump());
         ASSERT_TRUE(console.session.submit(20, *text));
-        ASSERT_TRUE(console.session.pump_request(20));
+        ASSERT_TRUE(console.session.pump());
         const auto capped = settings.snapshot();
         EXPECT_TRUE(capped.frame_pacing.enabled);
         EXPECT_DOUBLE_EQ(capped.frame_pacing.target_fps, 120);
@@ -317,7 +320,7 @@ namespace CE::Tools::Console {
         ASSERT_TRUE(console.session.submit(20, *request));
         runtime.reset();
         EXPECT_TRUE(settings.snapshot().closed);
-        ASSERT_TRUE(console.session.pump_request(20));
+        ASSERT_TRUE(console.session.pump());
         const auto closed = console.session.lookup(20);
         ASSERT_TRUE(closed);
         EXPECT_EQ((*closed)->stage, Stage::Failed);
@@ -471,7 +474,7 @@ namespace CE::Tools::Console {
             ASSERT_TRUE(resize);
             game.initialize = [&] {
                 ASSERT_TRUE(console.session.submit(1, *resize));
-                ASSERT_TRUE(console.session.pump_request(1));
+                ASSERT_TRUE(console.session.pump());
                 EXPECT_EQ((*console.session.lookup(1))->stage, Stage::Pending);
                 EXPECT_EQ(host.display->window.resizes, 0u);
                 if (retire)
@@ -496,5 +499,173 @@ namespace CE::Tools::Console {
             EXPECT_EQ(host.display->window.logical.width, 640);
             EXPECT_EQ(host.display->window.logical.height, 480);
         }
+    }
+
+    TEST(ConsoleRuntimeSettings, ServiceRegistersEngineCommands) {
+        Host host;
+        Game game;
+        Engine::GameRuntime runtime(host.engine, game);
+        Runtime::Service service(runtime, host.engine);
+        const auto client = service.connect();
+        EXPECT_EQ(service.registry().commands(client->context()).size(), 14u);
+        EXPECT_EQ(&client->registry(), &service.registry());
+        Presentation::Model model(client);
+        ASSERT_TRUE(model.submit("engine.fps_max.set 144"));
+        model.pump();
+        EXPECT_TRUE(runtime.settings().snapshot().frame_pacing.enabled);
+        EXPECT_DOUBLE_EQ(runtime.settings().snapshot().frame_pacing.target_fps, 144);
+        Authority foreign;
+        EXPECT_TRUE(service.registry().commands(foreign.issue(3)).empty());
+    }
+
+    TEST(ConsoleRuntimeSettings, ServiceSharesCommandsAcrossClients) {
+        Host host;
+        Game game;
+        Engine::GameRuntime runtime(host.engine, game);
+        Runtime::Service service(runtime, host.engine);
+        auto current = std::make_shared<std::uint64_t>(1);
+        UnsignedSetting module(
+            service.registry(), "module.limit", "Module extension", 1, 8,
+            {[current] { return *current; },
+             [current](std::uint64_t value) {
+                 *current = value;
+                 return true;
+             }},
+            1, 2
+        );
+        const auto first = service.connect(), second = service.connect();
+        EXPECT_NE(&first->session(), &second->session());
+        EXPECT_EQ(&first->registry(), &second->registry());
+        Presentation::Model first_model(first), second_model(second);
+        ASSERT_TRUE(first_model.submit("engine.fps_max.set 144"));
+        ASSERT_TRUE(second_model.submit("engine.fps_max.set 90"));
+        first_model.pump();
+        second_model.pump();
+        EXPECT_DOUBLE_EQ(runtime.settings().snapshot().frame_pacing.target_fps, 90);
+        first_model.close();
+        ASSERT_TRUE(second_model.submit("module.limit.set 7"));
+        second_model.pump();
+        EXPECT_EQ(*current, 7u);
+        ASSERT_TRUE(second_model.submit("engine.fps_max.set 120"));
+        second_model.pump();
+        EXPECT_DOUBLE_EQ(runtime.settings().snapshot().frame_pacing.target_fps, 120);
+    }
+
+    TEST(ConsoleRuntimeSettings, ServiceClosureCancelsClients) {
+        Host host;
+        Game game;
+        Engine::GameRuntime runtime(host.engine, game);
+        Runtime::Service service(runtime, host.engine);
+        const auto first = service.connect(), second = service.connect();
+        const auto request = bind_text(service.registry(), first->context(), "engine.fps_max.set 144");
+        ASSERT_TRUE(request);
+        ASSERT_TRUE(first->session().submit(1, *request));
+        ASSERT_TRUE(second->session().submit(1, *request));
+        service.close();
+        service.close();
+        ASSERT_TRUE(first->session().pump());
+        ASSERT_TRUE(second->session().pump());
+        for (const auto& client : {first, second}) {
+            const auto result = client->session().lookup(1);
+            ASSERT_TRUE(result);
+            EXPECT_EQ((*result)->stage, Stage::Cancelled);
+            EXPECT_TRUE(client->registry().commands(client->context()).empty());
+        }
+        EXPECT_FALSE(runtime.settings().snapshot().frame_pacing.enabled);
+        EXPECT_THROW(static_cast<void>(service.connect()), std::logic_error);
+        EXPECT_THROW(service.attach(runtime, host.engine), std::logic_error);
+    }
+
+    TEST(ConsoleRuntimeSettings, ServiceAttachmentRollsBack) {
+        Host host;
+        Game game;
+        Engine::GameRuntime runtime(host.engine, game);
+        Runtime::Service service;
+        const auto client = service.connect();
+        std::vector<std::unique_ptr<UnsignedSetting>> modules;
+        for (unsigned index = 0; index < 10; ++index)
+            modules.push_back(
+                std::make_unique<UnsignedSetting>(
+                    service.registry(), "module.limit" + std::to_string(index), "Module extension", 1, 8,
+                    UnsignedSettingOwner{[] { return 1u; }, [](std::uint64_t) { return true; }}, 1, 2
+                )
+            );
+        ASSERT_EQ(service.registry().commands(client->context()).size(), 20u);
+        EXPECT_THROW(service.attach(runtime, host.engine), std::runtime_error);
+        EXPECT_EQ(service.registry().commands(client->context()).size(), 20u);
+        EXPECT_FALSE(service.registry().describe("engine.fps_max.set", client->context()));
+        modules.pop_back();
+        service.attach(runtime, host.engine);
+        EXPECT_EQ(service.registry().commands(client->context()).size(), 32u);
+        EXPECT_TRUE(service.registry().describe("engine.fps_max.set", client->context()));
+        EXPECT_THROW(service.attach(runtime, host.engine), std::logic_error);
+    }
+
+    TEST(ConsoleRuntimeSettings, ServiceModuleHandles) {
+        Runtime::Service service;
+        const auto client = service.connect();
+        const auto handle = service.mint("entity");
+        ASSERT_TRUE(handle);
+        ASSERT_TRUE(service.alias("player", *handle));
+        const auto resolved = client->session().context().resolve("player", "entity");
+        ASSERT_TRUE(resolved);
+        EXPECT_EQ(*resolved, *handle);
+        Schema schema;
+        schema.type = Type::Handle;
+        schema.domain = "entity";
+        EXPECT_TRUE(validate(Value::handle(*handle), schema, client->context()));
+        service.close();
+        const auto closed = service.mint("entity");
+        ASSERT_FALSE(closed);
+        EXPECT_EQ(closed.error().code, Code::Expired);
+        EXPECT_FALSE(service.alias("other", *handle));
+    }
+
+    TEST(ConsoleRuntimeSettings, ServiceClosureStopsStreamedWork) {
+        struct Pending final : Work {
+            std::shared_ptr<std::pair<unsigned, unsigned>> counts;
+            explicit Pending(std::shared_ptr<std::pair<unsigned, unsigned>> value)
+            : counts(std::move(value)) {
+                result.value = Value::boolean(false);
+            }
+            void step() noexcept override {
+                ++counts->first;
+                result.stage = Stage::Pending;
+            }
+            void close() noexcept override {
+                ++counts->second;
+                result.stage = Stage::Cancelled;
+            }
+        };
+        Runtime::Service service;
+        auto counts = std::make_shared<std::pair<unsigned, unsigned>>(0, 0);
+        Descriptor descriptor;
+        descriptor.name = "module.pending";
+        descriptor.domain = "module";
+        descriptor.kind = Kind::Action;
+        descriptor.timing = Timing::OwnerProgress;
+        descriptor.result.type = Type::Boolean;
+        auto registration = service.registry().add<>(descriptor, [counts](const Context&) { return std::make_shared<Pending>(counts); });
+        ASSERT_TRUE(registration);
+        Presentation::Model model(service.connect());
+        ASSERT_TRUE(model.submit("bind F5 module.pending"));
+        const std::array records{CE::Input::Events::Record{
+            1,
+            {},
+            41,
+            CE::Input::DeviceKind::Keyboard,
+            CE::Input::Events::Button{
+                CE::Input::control_id(CE::Input::KeyboardKey::F5), CE::Input::Events::ButtonPhase::Press, CE::Input::Modifiers::None, -1,
+                -1, CE::Input::KeyboardKey::F5
+            }
+        }};
+        model.handle_bindings(records, true);
+        model.pump();
+        ASSERT_EQ(counts->first, 1u);
+        service.close();
+        model.pump();
+        EXPECT_EQ(counts->first, 1u);
+        EXPECT_EQ(counts->second, 1u);
+        EXPECT_FALSE(model.accepting());
     }
 }
