@@ -66,6 +66,29 @@ namespace CE::Platform::GLFW {
         return glfwGetWindowAttrib(glfw_window_, GLFW_FOCUSED) == GLFW_TRUE;
     }
 
+    std::string Window::clipboard_text() const {
+        // Attribute errors to this operation rather than a preceding native call.
+        static_cast<void>(glfwGetError(nullptr));
+        const auto* text = glfwGetClipboardString(glfw_window_);
+        const auto error = glfwGetError(nullptr);
+        if (error != GLFW_NO_ERROR && error != GLFW_FORMAT_UNAVAILABLE) {
+            Detail::report_glfw_diagnostics("clipboard_read", true);
+            throw ::CE::Exceptions::failed_operation(CE_HERE, "Could not read native clipboard text");
+        }
+        return text ? std::string(text) : std::string{};
+    }
+
+    void Window::set_clipboard_text(const std::string& text) {
+        if (text.find('\0') != std::string::npos)
+            throw ::CE::Exceptions::invalid_args(CE_HERE, "Clipboard text must not contain NUL");
+        static_cast<void>(glfwGetError(nullptr));
+        glfwSetClipboardString(glfw_window_, text.c_str());
+        if (glfwGetError(nullptr) != GLFW_NO_ERROR) {
+            Detail::report_glfw_diagnostics("clipboard_write", true);
+            throw ::CE::Exceptions::failed_operation(CE_HERE, "Could not write native clipboard text");
+        }
+    }
+
     bool Window::consume_close_intent() {
         if (glfwWindowShouldClose(glfw_window_) != GLFW_TRUE)
             return false;

@@ -21,9 +21,11 @@
 #include <cstdint>
 #include <filesystem>
 #include <future>
+#include <initializer_list>
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -48,13 +50,21 @@ namespace {
         bool game_stopped = false;
         bool renderer_stopped = false;
         unsigned presentations = 0;
+        std::string clipboard = "seed";
+        std::vector<std::string> clipboard_operations;
+        unsigned clipboard_reads = 0, clipboard_writes = 0;
+        bool clipboard_read_failure = false, clipboard_write_failure = false;
+        bool clipboard_done = false;
+        std::string clipboard_final_value;
     };
 
     class Window final : public CE::Platform::Window {
         const std::thread::id owner_ = std::this_thread::get_id();
         const std::chrono::steady_clock::time_point deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        RuntimeState* state_ = nullptr;
 
     public:
+        explicit Window(RuntimeState* state = nullptr) : state_(state) {}
         CE::Platform::Dimensions<int> logical_size() const override {
             EXPECT_EQ(std::this_thread::get_id(), owner_);
             return {320, 240};
@@ -68,6 +78,27 @@ namespace {
         void resize(int, int) override {}
         void set_mode(CE::Platform::WindowMode) override {}
         void hide_cursor(bool) const override {}
+        bool supports_clipboard() const noexcept override { return state_ != nullptr; }
+        std::string clipboard_text() const override {
+            EXPECT_EQ(std::this_thread::get_id(), owner_);
+            if (!state_)
+                throw std::logic_error("Clipboard fixture is unavailable");
+            ++state_->clipboard_reads;
+            state_->clipboard_operations.push_back("read:" + state_->clipboard);
+            if (state_->clipboard_read_failure)
+                throw std::runtime_error("Controlled clipboard read failure");
+            return state_->clipboard;
+        }
+        void set_clipboard_text(const std::string& text) override {
+            EXPECT_EQ(std::this_thread::get_id(), owner_);
+            if (!state_)
+                throw std::logic_error("Clipboard fixture is unavailable");
+            ++state_->clipboard_writes;
+            state_->clipboard_operations.push_back("write:" + text);
+            if (state_->clipboard_write_failure)
+                throw std::runtime_error("Controlled clipboard write failure");
+            state_->clipboard = text;
+        }
     };
 
     class Display final : public CE::Platform::DisplaySystem {
@@ -75,6 +106,7 @@ namespace {
         Window window_;
 
     public:
+        explicit Display(RuntimeState* state = nullptr) : window_(state) {}
         const std::vector<CE::Platform::Monitor>& monitors() const override { return monitors_; }
         int monitor_count() const override { return 1; }
         const CE::Platform::Monitor& primary_monitor() const override { return monitors_.front(); }
@@ -345,6 +377,209 @@ namespace {
         }
     };
 
+    enum class ClipboardScenario { Ordered, ReadFailure, WriteFailure, WidgetFocus, RoutedFocus, DocumentClosed, Shutdown };
+
+    class ClipboardGame final : public CE::Game::AbstractGame {
+        CE::Runtime::Context& engine_;
+        RuntimeState& state_;
+        ClipboardScenario scenario_;
+        CE::Runtime::RunMode mode_;
+        std::unique_ptr<Session> session_;
+        Rml::ElementDocument* document_ = nullptr;
+        Rml::ElementFormControlInput* field_ = nullptr;
+        Rml::ElementFormControlInput* other_ = nullptr;
+        CE::Input::Routing::Lease successor_;
+        std::future<void> barrier_;
+        std::uint64_t sequence_ = 0;
+        bool started_ = false;
+
+        static CE::Input::Events::Button key(
+            const CE::Input::KeyboardKey identity,
+            const CE::Input::Events::ButtonPhase phase = CE::Input::Events::ButtonPhase::Press,
+            const CE::Input::Modifiers modifiers = CE::Input::Modifiers::Control
+        ) {
+            return {CE::Input::control_id(identity), phase, modifiers, -1, -1, identity};
+        }
+
+        void send(std::initializer_list<CE::Input::Events::Payload> payloads) {
+            const auto focus = engine_.input().routing().current();
+            std::vector<CE::Input::Events::Record> records;
+            records.reserve(payloads.size());
+            for (const auto& payload : payloads)
+                records.push_back({++sequence_, {}, 1, CE::Input::DeviceKind::Keyboard, payload, focus->target, focus->epoch, false});
+            session_->handle_input(records, false);
+        }
+
+        void finish(const CE::Game::TickContext& tick) {
+            state_.clipboard_final_value = field_->GetValue();
+            state_.clipboard_done = true;
+            tick.request_stop();
+        }
+
+    public:
+        ClipboardGame(CE::Runtime::Context& engine, RuntimeState& state, ClipboardScenario scenario, CE::Runtime::RunMode mode)
+            : engine_(engine), state_(state), scenario_(scenario), mode_(mode) {}
+
+        void init_platform() override {}
+        void deinit_platform() override {
+            EXPECT_EQ(std::this_thread::get_id(), state_.platform);
+            field_ = nullptr;
+            other_ = nullptr;
+            document_ = nullptr;
+            successor_.reset();
+            session_.reset();
+            state_.game_stopped = true;
+        }
+        void init_simulation() override {
+            state_.simulation = std::this_thread::get_id();
+            session_ = std::make_unique<Session>(engine_, 7);
+            EXPECT_TRUE(session_->capabilities().clipboard);
+            document_ = &RmlUiTests::document(*session_);
+            document_->SetInnerRML("<input id='field' type='text' /><input id='other' type='text' />");
+            field_ = &RmlUiTests::field(*document_);
+            other_ = dynamic_cast<Rml::ElementFormControlInput*>(document_->GetElementById("other"));
+            if (!other_)
+                throw std::runtime_error("Missing second clipboard field");
+            other_->SetValue("other");
+            field_->SetValue(scenario_ == ClipboardScenario::Ordered ? "left right" : "preserved");
+            session_->update_time(0);
+            session_->request_keyboard_focus();
+            if (!field_->Focus())
+                throw std::runtime_error("Cannot focus runtime clipboard field");
+            if (scenario_ == ClipboardScenario::Ordered)
+                field_->SetSelectionRange(5, 5);
+            else
+                field_->SetSelectionRange(1, 4);
+        }
+        void update(const CE::Game::TickContext& tick) override {
+            using K = CE::Input::KeyboardKey;
+            using M = CE::Input::Modifiers;
+            constexpr auto release = CE::Input::Events::ButtonPhase::Release;
+            EXPECT_EQ(std::this_thread::get_id(), state_.simulation);
+            if (!started_) {
+                started_ = true;
+                if (scenario_ == ClipboardScenario::Ordered) {
+                    send({key(K::V), key(K::V, release, M::None), CE::Input::Events::Text{U'!'},
+                        key(K::A), key(K::A, release, M::None), key(K::C), key(K::C, release, M::None),
+                        key(K::End), key(K::End, release, M::None), CE::Input::Events::Text{U'>'},
+                        key(K::V), key(K::V, release, M::None)});
+                    if (mode_ == CE::Runtime::RunMode::Sequential)
+                        EXPECT_EQ(field_->GetValue(), "left right");
+                    return;
+                }
+                if (scenario_ == ClipboardScenario::WriteFailure) {
+                    send({key(K::C), key(K::C, release, M::None)});
+                    field_->SetValue("later prompt");
+                } else {
+                    // Finish this batch at the paste request, before another toolkit
+                    // delivery could consume a ready platform result.
+                    send({key(K::V)});
+                    if (scenario_ == ClipboardScenario::WidgetFocus) {
+                        if (!other_->Focus())
+                            throw std::runtime_error("Cannot transfer clipboard widget focus");
+                    } else if (scenario_ == ClipboardScenario::RoutedFocus)
+                        successor_ = engine_.input().routing().focus(99);
+                    else if (scenario_ == ClipboardScenario::DocumentClosed) {
+                        document_->Close();
+                        if (!session_->context().Update())
+                            throw std::runtime_error("Cannot retire clipboard document");
+                        document_ = session_->context().LoadDocumentFromMemory(
+                            "<rml><body><input id='field' type='text' /></body></rml>"
+                        );
+                        if (!document_)
+                            throw std::runtime_error("Cannot load replacement clipboard document");
+                        document_->Show();
+                        field_ = &RmlUiTests::field(*document_);
+                        other_ = nullptr;
+                        field_->SetValue("replacement");
+                        if (!field_->Focus())
+                            throw std::runtime_error("Cannot focus replacement clipboard field");
+                    } else if (scenario_ == ClipboardScenario::Shutdown) {
+                        finish(tick);
+                        return;
+                    }
+                }
+                barrier_ = engine_.platform_dispatcher().submit([](CE::Runtime::Context&) {});
+                return;
+            }
+
+            if (scenario_ == ClipboardScenario::Ordered) {
+                // record() must also adopt ready clipboard results when no new
+                // hardware input arrives, while retaining subsequent input order.
+                static_cast<void>(session_->record());
+                if (field_->GetValue() == "left seed!right>left seed!right")
+                    finish(tick);
+                return;
+            }
+            if (barrier_.wait_for(std::chrono::seconds{0}) != std::future_status::ready)
+                return;
+            barrier_.get();
+            if (scenario_ == ClipboardScenario::WriteFailure)
+                session_->handle_input({}, false);
+            else
+                static_cast<void>(session_->record());
+
+            if (scenario_ == ClipboardScenario::DocumentClosed)
+                EXPECT_EQ(field_->GetValue(), "replacement");
+            else if (scenario_ == ClipboardScenario::WriteFailure)
+                EXPECT_EQ(field_->GetValue(), "later prompt");
+            else {
+                EXPECT_EQ(field_->GetValue(), "preserved");
+                if (scenario_ == ClipboardScenario::ReadFailure) {
+                    Rml::String selection;
+                    field_->GetSelection(nullptr, nullptr, &selection);
+                    EXPECT_EQ(selection, "res");
+                } else if (scenario_ == ClipboardScenario::WidgetFocus) {
+                    EXPECT_EQ(other_->GetValue(), "other");
+                    EXPECT_EQ(session_->context().GetFocusElement(), other_);
+                } else if (scenario_ == ClipboardScenario::RoutedFocus)
+                    EXPECT_TRUE(successor_.owns_focus());
+            }
+            finish(tick);
+        }
+        void prepare_render_frame(CE::Rendering::FrameWriter&) const override {}
+    };
+
+    void run_clipboard(const CE::Runtime::RunMode mode, const ClipboardScenario scenario) {
+        SCOPED_TRACE(mode == CE::Runtime::RunMode::Sequential ? "Sequential" : "Concurrent");
+        RuntimeState state;
+        state.clipboard_read_failure = scenario == ClipboardScenario::ReadFailure;
+        state.clipboard_write_failure = scenario == ClipboardScenario::WriteFailure;
+        EXPECT_EQ(Rml::GetSystemInterface(), nullptr);
+        CE::Runtime::Context engine(
+            std::make_unique<Display>(&state), std::make_unique<Surface>(state), std::make_unique<Renderer>(state),
+            std::make_unique<Resources>(state), std::make_unique<Input>(state)
+        );
+        ClipboardGame game(engine, state, scenario, mode);
+        CE::Runtime::GameRuntime runtime(engine, game, mode);
+        runtime.run();
+        EXPECT_TRUE(state.clipboard_done);
+        EXPECT_TRUE(state.game_stopped);
+        EXPECT_TRUE(state.renderer_stopped);
+        EXPECT_FALSE(state.input_attached);
+        EXPECT_EQ(Rml::GetSystemInterface(), nullptr);
+        EXPECT_EQ(state.simulation == state.platform, mode == CE::Runtime::RunMode::Sequential);
+        if (scenario == ClipboardScenario::Ordered) {
+            EXPECT_EQ(state.clipboard_final_value, "left seed!right>left seed!right");
+            EXPECT_EQ(state.clipboard_operations,
+                (std::vector<std::string>{"read:seed", "write:left seed!right", "read:left seed!right"}));
+            EXPECT_EQ(state.clipboard_reads, 2u);
+            EXPECT_EQ(state.clipboard_writes, 1u);
+        } else if (scenario == ClipboardScenario::WriteFailure) {
+            EXPECT_EQ(state.clipboard_operations, (std::vector<std::string>{"write:res"}));
+            EXPECT_EQ(state.clipboard, "seed");
+        } else if (scenario != ClipboardScenario::Shutdown) {
+            EXPECT_EQ(state.clipboard_operations, (std::vector<std::string>{"read:seed"}));
+            EXPECT_EQ(state.clipboard_writes, 0u);
+        } else {
+            EXPECT_EQ(state.clipboard_final_value, "preserved");
+            EXPECT_LE(state.clipboard_reads, 1u);
+            EXPECT_EQ(state.clipboard_writes, 0u);
+        }
+        const auto expected_failures = scenario == ClipboardScenario::ReadFailure || scenario == ClipboardScenario::WriteFailure ? 1u : 0u;
+        EXPECT_EQ(engine.platform_dispatcher().diagnostics().failures, expected_failures);
+    }
+
     void run_ui(const CE::Runtime::RunMode mode, bool automatic_time = false) {
         RuntimeState state;
         EXPECT_EQ(Rml::GetSystemInterface(), nullptr);
@@ -411,4 +646,33 @@ TEST(ui_rmlui_runtime, concurrent) {
 TEST(ui_rmlui_runtime, automatic_time) {
     run_ui(CE::Runtime::RunMode::Sequential, true);
     run_ui(CE::Runtime::RunMode::Concurrent, true);
+}
+
+TEST(ui_rmlui_runtime, clipboard_ordered) {
+    run_clipboard(CE::Runtime::RunMode::Sequential, ClipboardScenario::Ordered);
+    run_clipboard(CE::Runtime::RunMode::Concurrent, ClipboardScenario::Ordered);
+}
+
+TEST(ui_rmlui_runtime, clipboard_failure) {
+    for (const auto mode : {CE::Runtime::RunMode::Sequential, CE::Runtime::RunMode::Concurrent}) {
+        run_clipboard(mode, ClipboardScenario::ReadFailure);
+        run_clipboard(mode, ClipboardScenario::WriteFailure);
+    }
+}
+
+TEST(ui_rmlui_runtime, clipboard_focus_cancellation) {
+    for (const auto mode : {CE::Runtime::RunMode::Sequential, CE::Runtime::RunMode::Concurrent}) {
+        run_clipboard(mode, ClipboardScenario::WidgetFocus);
+        run_clipboard(mode, ClipboardScenario::RoutedFocus);
+    }
+}
+
+TEST(ui_rmlui_runtime, clipboard_document_cancellation) {
+    run_clipboard(CE::Runtime::RunMode::Sequential, ClipboardScenario::DocumentClosed);
+    run_clipboard(CE::Runtime::RunMode::Concurrent, ClipboardScenario::DocumentClosed);
+}
+
+TEST(ui_rmlui_runtime, clipboard_shutdown) {
+    run_clipboard(CE::Runtime::RunMode::Sequential, ClipboardScenario::Shutdown);
+    run_clipboard(CE::Runtime::RunMode::Concurrent, ClipboardScenario::Shutdown);
 }

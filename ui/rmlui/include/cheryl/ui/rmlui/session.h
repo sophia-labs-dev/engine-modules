@@ -16,6 +16,7 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <string>
 
 namespace CE::Runtime {
     class Context;
@@ -26,19 +27,28 @@ namespace CE::Text {
 }
 
 namespace CE::UI::RmlUi {
+    /** Owned synchronous clipboard callbacks for standalone hosts. Supply both or neither.
+     * Calls run on the UI owner; referenced host state must outlive the session. Exceptions propagate
+     * before native cut/paste changes text. Runtime sessions use platform requests by default.
+     */
+    struct ClipboardCallbacks {
+        std::function<std::string()> read; ///< Copy current UTF-8 clipboard text; empty means no text.
+        std::function<void(const std::string&)> write; ///< Publish copied UTF-8 text before returning.
+    };
     /** Session-owned CPU toolkit limits, validated during construction. */
     struct SessionOptions {
         // Core's stock font atlas can allocate up to 1024 per dimension.
         unsigned int maximum_texture_size = 4096; ///< Maximum texture dimension in pixels; positive/representable; at least 1024 for the native font atlas.
         bool automatic_view = false; ///< Context construction follows SimulationView; standalone construction requires explicit follow_view().
         bool automatic_time = false; ///< Context construction advances on future simulation steps; manual update_time() then rejects.
+        ClipboardCallbacks clipboard; ///< Optional host clipboard override; retained by value.
     };
 
     /** Copied support snapshot; committed text does not imply IME composition or full text-editor shaping. */
     struct Capabilities {
         bool keyboard_focus = false; ///< Input supports routed keyboard-focus leases.
         bool committed_text = false; ///< Input supports committed Unicode Text records.
-        bool clipboard = false; ///< Clipboard integration is unavailable in the current adapter.
+        bool clipboard = false; ///< A host or runtime clipboard transport is configured; native availability can still fail.
         bool cursor = false; ///< Native OS cursor control is unavailable in the current adapter.
         bool ime = false; ///< IME composition is unavailable.
         bool rectangular_clipping = true; ///< Axis-aligned rectangular clip recording is available.
@@ -127,6 +137,11 @@ namespace CE::UI::RmlUi {
 
 /** @fn CE::UI::RmlUi::Session::Session(CE::Runtime::Context& engine, CE::Input::Routing::TargetId target, SessionOptions options)
  * Construct using engine.input() and engine.fonts(). Acquire this on the permitted owner after Engine initialization; preserve the input lifetime and release the session before runtime input teardown.
+ * Without host callbacks, clipboard requests run on platform without blocking UI updates.
+ * Paste and subsequent toolkit input wait for its result, then resume on handle_input() or
+ * record(); losing widget/routing focus cancels the pending input. Copy/cut accept an owned
+ * write request immediately; later native failure is logged. Unsupported native clipboard
+ * reads are logged and leave text unchanged. No native window is borrowed by the UI owner.
  * @param target Nonzero application-chosen keyboard/text routing identity for this entire session. Components share it; numeric magnitude gives no priority. Choose distinct IDs for independent recipients sharing one input system.
  * @see [Session routing and widget focus](cheryl-guide:gui/index#session-routing-and-widget-focus)
  */

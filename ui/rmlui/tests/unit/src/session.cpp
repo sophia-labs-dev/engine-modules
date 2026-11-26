@@ -331,6 +331,56 @@ TEST(ui_rmlui_session, editing) {
     EXPECT_THROW(session.handle_input(input.emit(CE::Input::Events::Text{0xD800})->records, false), CE::Exceptions::invalid_args);
 }
 
+TEST(ui_rmlui_session, clipboard_callbacks) {
+    Input input;
+    std::string clipboard;
+    bool fail_read = false, fail_write = false;
+    SessionOptions options;
+    options.clipboard = {
+        [&] {
+            if (fail_read) throw std::runtime_error("clipboard read failed");
+            return clipboard;
+        },
+        [&](const std::string& text) {
+            if (fail_write) throw std::runtime_error("clipboard write failed");
+            clipboard = text;
+        }
+    };
+    Session session(input, 7, options);
+    EXPECT_TRUE(session.capabilities().clipboard);
+    auto& document = RmlUiTests::document(session);
+    auto& field = RmlUiTests::field(document);
+    session.request_keyboard_focus();
+    ASSERT_TRUE(field.Focus());
+    field.SetValue("keep");
+    field.Select();
+    fail_write = true;
+    EXPECT_THROW(session.handle_input(input.emit(key(KeyboardKey::X, Modifiers::Control))->records, false), std::runtime_error);
+    EXPECT_EQ(field.GetValue(), "keep");
+    fail_write = false;
+    session.handle_input(input.emit(key(KeyboardKey::Insert, Modifiers::Control))->records, false);
+    EXPECT_EQ(clipboard, "keep");
+    fail_read = true;
+    EXPECT_THROW(session.handle_input(input.emit(key(KeyboardKey::V, Modifiers::Control))->records, false), std::runtime_error);
+    EXPECT_EQ(field.GetValue(), "keep");
+    fail_read = false;
+    clipboard = "pasted";
+    session.handle_input(input.emit(key(KeyboardKey::Insert, Modifiers::Shift))->records, false);
+    EXPECT_EQ(field.GetValue(), "pasted");
+    field.Select();
+    session.handle_input(input.emit(key(KeyboardKey::Delete, Modifiers::Shift))->records, false);
+    EXPECT_EQ(clipboard, "pasted");
+    EXPECT_TRUE(field.GetValue().empty());
+}
+
+TEST(ui_rmlui_session, clipboard_callback_validation) {
+    Input input;
+    SessionOptions options;
+    options.clipboard.read = [] { return std::string{}; };
+    EXPECT_THROW(Session(input, 7, options), CE::Exceptions::invalid_args);
+    EXPECT_EQ(Rml::GetSystemInterface(), nullptr);
+}
+
 TEST(ui_rmlui_session, click_position) {
     Input input;
     Session session(input, 7);

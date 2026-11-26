@@ -64,6 +64,9 @@ namespace CE::Platform::GLFW {
         CE_NATIVE_GLFW_API void resize(int width, int height) override;
         CE_NATIVE_GLFW_API void set_mode(::CE::Platform::WindowMode mode) override;
         CE_NATIVE_GLFW_API void hide_cursor(bool hide) const override;
+        [[nodiscard]] bool supports_clipboard() const noexcept override { return true; }
+        [[nodiscard]] CE_NATIVE_GLFW_API std::string clipboard_text() const override;
+        CE_NATIVE_GLFW_API void set_clipboard_text(const std::string& text) override;
 
         // Context operations may run on a rendering owner after platform creation.
         // Release a context before transferring it to another thread.
@@ -132,6 +135,20 @@ namespace CE::Platform::GLFW {
 
 /** @fn void CE::Platform::GLFW::Window::hide_cursor(bool hide) const
  * Set native cursor hidden/normal mode on platform; this does not supply toolkit OS cursor services or relative pointer capture.
+ */
+
+/** @fn bool CE::Platform::GLFW::Window::supports_clipboard() const noexcept
+ * Return true for native UTF-8 clipboard text support. Query on the platform owner.
+ */
+
+/** @fn std::string CE::Platform::GLFW::Window::clipboard_text() const
+ * Copy native UTF-8 text on the platform owner. Empty/non-text clipboard content returns empty;
+ * other native failures throw failed_operation. The result survives subsequent clipboard calls.
+ */
+
+/** @fn void CE::Platform::GLFW::Window::set_clipboard_text(const std::string& text)
+ * Copy UTF-8 text on the platform owner. Empty text is supported; embedded NUL rejects with invalid_args
+ * before changing the clipboard. Native failures throw failed_operation without a rollback guarantee.
  */
 
 /** @fn void CE::Platform::GLFW::Window::make_context_current(int swap_interval)

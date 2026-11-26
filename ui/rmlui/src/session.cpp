@@ -15,8 +15,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
+#include <future>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -60,6 +63,8 @@ namespace CE::UI::RmlUi {
         class System final : public Rml::SystemInterface {
         public:
             double elapsed = 0;
+            ClipboardCallbacks clipboard;
+            std::optional<std::string> paste_text;
 
             double GetElapsedTime() override { return elapsed; }
             bool LogMessage(const Rml::Log::Type type, const Rml::String& message) override {
@@ -72,11 +77,18 @@ namespace CE::UI::RmlUi {
                 return true;
             }
             void SetMouseCursor(const Rml::String&) override {}
-            void SetClipboardText(const Rml::String&) override {
-                throw Exceptions::failed_operation(CE_HERE, "RmlUi OS clipboard service is unavailable");
+            void SetClipboardText(const Rml::String& text) override {
+                if (!clipboard.write)
+                    throw Exceptions::failed_operation(CE_HERE, "RmlUi OS clipboard service is unavailable");
+                clipboard.write(text);
             }
-            void GetClipboardText(Rml::String&) override {
-                throw Exceptions::failed_operation(CE_HERE, "RmlUi OS clipboard service is unavailable");
+            void GetClipboardText(Rml::String& text) override {
+                if (paste_text)
+                    text = *paste_text;
+                else if (clipboard.read)
+                    text = clipboard.read();
+                else
+                    throw Exceptions::failed_operation(CE_HERE, "RmlUi OS clipboard service is unavailable");
             }
             void ActivateKeyboard(Rml::Vector2f, float) override {}
             void DeactivateKeyboard() override {}
@@ -162,7 +174,7 @@ namespace CE::UI::RmlUi {
         CE::Input::System& input;
         const CE::Input::Routing::TargetId target;
         const std::thread::id thread = std::this_thread::get_id();
-        const Capabilities capabilities;
+        Capabilities capabilities;
         CE::Input::Capture::Lease events;
         CE::Input::Capture::Lease text;
         CE::Input::Routing::Lease focus;
@@ -182,19 +194,93 @@ namespace CE::UI::RmlUi {
         RenderTarget renderer;
         LibraryLease library;
         Rml::Context* context = nullptr;
+        struct QueuedInput {
+            std::function<void()> apply;
+            bool paste = false;
+        };
+        std::deque<QueuedInput> queued_input;
+        std::function<std::future<std::string>()> read_clipboard;
+        std::vector<std::future<void>> clipboard_writes;
+        std::future<std::string> clipboard_read;
+        std::function<void()> pending_paste;
+        Rml::ObserverPtr<Rml::Element> paste_focus;
+        std::uint64_t paste_epoch = 0;
 
         State(CE::Input::System& source, const CE::Input::Routing::TargetId id, const SessionOptions options)
         : input(source),
           target(id),
-          capabilities{source.supports_focus(), source.supports(CE::Input::Capture::Channel::Text)},
+          capabilities{source.supports_focus(), source.supports(CE::Input::Capture::Channel::Text), bool(options.clipboard.read)},
           events(source.capture(CE::Input::Capture::Channel::Events)),
           renderer(options.maximum_texture_size),
           library(system, renderer) {
+            system.clipboard = options.clipboard;
             context = Rml::CreateContext("cheryl-ui", {1, 1});
             if (!context)
                 throw Exceptions::failed_operation(CE_HERE, "Cannot create the RmlUi context");
             context->SetDensityIndependentPixelRatio(1);
             context->EnableMouseCursor(false);
+        }
+
+        void cancel_pending_input() {
+            clipboard_read = {};
+            pending_paste = {};
+            paste_focus.reset();
+            queued_input.clear();
+        }
+
+        void deliver(std::function<void()> apply, const bool paste = false) {
+            queued_input.push_back({std::move(apply), paste});
+            drain_input();
+        }
+
+        void drain_input() {
+            using namespace std::chrono_literals;
+            std::erase_if(clipboard_writes, [](auto& result) {
+                if (result.wait_for(0s) != std::future_status::ready)
+                    return false;
+                try { result.get(); }
+                catch (const std::exception& error) {
+                    CE_LOG_WARN(CE::Logging::Categories::rendering, "subsystem=rmlui operation=clipboard_write error={}", error.what());
+                }
+                return true;
+            });
+            if (clipboard_read.valid()) {
+                if (!paste_focus || context->GetFocusElement() != paste_focus.get() ||
+                    paste_epoch != focus_epoch || !focus.owns_focus()) {
+                    cancel_pending_input();
+                    return;
+                }
+                if (clipboard_read.wait_for(0s) != std::future_status::ready)
+                    return;
+                try { system.paste_text = clipboard_read.get(); }
+                catch (const std::exception& error) {
+                    CE_LOG_WARN(CE::Logging::Categories::rendering, "subsystem=rmlui operation=clipboard_read error={}", error.what());
+                }
+                auto paste = std::move(pending_paste);
+                paste_focus.reset();
+                if (system.paste_text) {
+                    try { paste(); }
+                    catch (...) { system.paste_text.reset(); throw; }
+                    system.paste_text.reset();
+                }
+            }
+            while (!queued_input.empty()) {
+                auto event = std::move(queued_input.front());
+                queued_input.pop_front();
+                auto* selected = context->GetFocusElement();
+                if (event.paste && read_clipboard && selected && !selected->HasAttribute("readonly")) {
+                    try { clipboard_read = read_clipboard(); }
+                    catch (const std::exception& error) {
+                        CE_LOG_WARN(CE::Logging::Categories::rendering, "subsystem=rmlui operation=clipboard_read error={}", error.what());
+                        continue;
+                    }
+                    pending_paste = std::move(event.apply);
+                    paste_focus = selected->GetObserverPtr();
+                    paste_epoch = focus_epoch;
+                    return;
+                }
+                event.apply();
+            }
         }
 
         FontRegistration& reserve_font(const CE::Text::Font& selected) {
@@ -268,6 +354,8 @@ namespace CE::UI::RmlUi {
             throw Exceptions::invalid_args(CE_HERE, "RmlUi's stock font atlas needs a texture bound of at least 1024");
         if (options.automatic_view || options.automatic_time)
             throw Exceptions::invalid_args(CE_HERE, "Automatic runtime services require a Context");
+        if (bool(options.clipboard.read) != bool(options.clipboard.write))
+            throw Exceptions::invalid_args(CE_HERE, "Clipboard callbacks require both read and write");
         state_ = std::make_shared<State>(input, target, options);
     }
 
@@ -291,6 +379,19 @@ namespace CE::UI::RmlUi {
 
     Session::Session(CE::Runtime::Context& engine, const CE::Input::Routing::TargetId target, const SessionOptions options)
     : Session(engine.input(), engine.fonts(), target, manual_options(options)) {
+        if (!options.clipboard.read) {
+            auto& state = owner();
+            const auto platform = engine.platform_dispatcher().submission();
+            state.read_clipboard = [platform] {
+                return platform.submit([](CE::Runtime::Context& context) { return context.window().clipboard_text(); });
+            };
+            state.system.clipboard.write = [platform, weak = std::weak_ptr(state_)](const std::string& text) {
+                auto completion = platform.submit([text](CE::Runtime::Context& context) { context.window().set_clipboard_text(text); });
+                if (const auto current = weak.lock())
+                    current->clipboard_writes.push_back(std::move(completion));
+            };
+            state.capabilities.clipboard = true;
+        }
         if (options.automatic_view)
             follow_view(engine.simulation_view());
         if (options.automatic_time)
@@ -425,6 +526,7 @@ namespace CE::UI::RmlUi {
 
     void Session::release_keyboard_focus() {
         auto& state = owner();
+        state.cancel_pending_input();
         state.focus.reset();
         state.text.reset();
         if (auto* element = state.context->GetFocusElement())
@@ -445,10 +547,11 @@ namespace CE::UI::RmlUi {
         const std::function<bool(const CE::Input::Events::Record&)>& before_record
     ) {
         auto& state = owner();
+        state.drain_input();
         const auto focus_epoch = state.focus_epoch;
         const auto leave_unselected_pointer = [&] {
             if ((!pointer_selected || !state.pointer_view) && state.pointer_active) {
-                state.context->ProcessMouseLeave();
+                state.deliver([context = state.context] { context->ProcessMouseLeave(); });
                 state.pointer_active = false;
             }
         };
@@ -468,20 +571,35 @@ namespace CE::UI::RmlUi {
                 if (const auto* text = std::get_if<CE::Input::Events::Text>(&record.data)) {
                     if (text->codepoint > 0x10FFFF || (text->codepoint >= 0xD800 && text->codepoint <= 0xDFFF))
                         throw Exceptions::invalid_args(CE_HERE, "RmlUi text input requires a Unicode scalar");
-                    state.context->ProcessTextInput(static_cast<Rml::Character>(text->codepoint));
+                    state.deliver([context = state.context, codepoint = text->codepoint] {
+                        context->ProcessTextInput(static_cast<Rml::Character>(codepoint));
+                    });
                 } else if (button) {
-                    const auto key = keyboard_key(button->key);
-                    if (key == Rml::Input::KI_UNKNOWN || clipboard_shortcut(*button))
+                    auto key = keyboard_key(button->key);
+                    int flags = modifiers(button->modifiers);
+                    if (key == Rml::Input::KI_UNKNOWN || (!state.capabilities.clipboard && clipboard_shortcut(*button)))
                         continue;
+                    if (flags & Rml::Input::KM_META)
+                        flags |= Rml::Input::KM_CTRL;
+                    if (key == Rml::Input::KI_INSERT && (flags & Rml::Input::KM_CTRL))
+                        key = Rml::Input::KI_C;
+                    else if (key == Rml::Input::KI_INSERT && (flags & Rml::Input::KM_SHIFT)) {
+                        key = Rml::Input::KI_V;
+                        flags = (flags & ~Rml::Input::KM_SHIFT) | Rml::Input::KM_CTRL;
+                    } else if (key == Rml::Input::KI_DELETE && (flags & Rml::Input::KM_SHIFT)) {
+                        key = Rml::Input::KI_X;
+                        flags = (flags & ~Rml::Input::KM_SHIFT) | Rml::Input::KM_CTRL;
+                    }
                     if (button->phase == CE::Input::Events::ButtonPhase::Release)
-                        state.context->ProcessKeyUp(key, modifiers(button->modifiers));
+                        state.deliver([context = state.context, key, flags] { context->ProcessKeyUp(key, flags); });
                     else
-                        state.context->ProcessKeyDown(key, modifiers(button->modifiers));
+                        state.deliver([context = state.context, key, flags] { context->ProcessKeyDown(key, flags); },
+                            key == Rml::Input::KI_V && (flags & Rml::Input::KM_CTRL));
                 }
             } else if (record.device_kind == CE::Input::DeviceKind::Mouse && pointer_selected && state.pointer_view) {
                 const int flags = modifiers(state.modifier_state);
                 if (const auto* move = std::get_if<CE::Input::Events::Pointer>(&record.data)) {
-                    pointer(*state.context, *move, flags);
+                    state.deliver([context = state.context, position = *move, flags] { pointer(*context, position, flags); });
                     state.pointer_active = true;
                 } else if (button) {
                     const int index = mouse_button(button->mouse_button);
@@ -489,19 +607,21 @@ namespace CE::UI::RmlUi {
                         continue;
                     if (!button->position)
                         throw Exceptions::invalid_args(CE_HERE, "RmlUi pointer buttons need an observation-time position");
-                    pointer(*state.context, *button->position, flags);
+                    state.deliver([context = state.context, position = *button->position, flags] { pointer(*context, position, flags); });
                     state.pointer_active = true;
                     if (button->phase == CE::Input::Events::ButtonPhase::Release)
-                        state.context->ProcessMouseButtonUp(index, flags);
+                        state.deliver([context = state.context, index, flags] { context->ProcessMouseButtonUp(index, flags); });
                     else
-                        state.context->ProcessMouseButtonDown(index, flags);
+                        state.deliver([context = state.context, index, flags] { context->ProcessMouseButtonDown(index, flags); });
                 } else if (const auto* scroll = std::get_if<CE::Input::Events::Scroll>(&record.data)) {
                     if (!scroll->position || !std::isfinite(scroll->x) || !std::isfinite(scroll->y) ||
                         !std::isfinite(static_cast<float>(scroll->x)) || !std::isfinite(static_cast<float>(scroll->y)))
                         throw Exceptions::invalid_args(CE_HERE, "RmlUi scrolling needs a position and finite representable deltas");
-                    pointer(*state.context, *scroll->position, flags);
+                    state.deliver([context = state.context, position = *scroll->position, flags] { pointer(*context, position, flags); });
                     state.pointer_active = true;
-                    state.context->ProcessMouseWheel({-static_cast<float>(scroll->x), -static_cast<float>(scroll->y)}, flags);
+                    state.deliver([context = state.context, flags, x = scroll->x, y = scroll->y] {
+                        context->ProcessMouseWheel({-static_cast<float>(x), -static_cast<float>(y)}, flags);
+                    });
                 }
             }
         }
@@ -514,6 +634,7 @@ namespace CE::UI::RmlUi {
 
     RecordedScene Session::record() {
         auto& state = owner();
+        state.drain_input();
         try {
             if (!state.context->Update())
                 throw Exceptions::failed_operation(CE_HERE, "RmlUi context update failed");

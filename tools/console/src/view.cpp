@@ -5,12 +5,16 @@
 #include <ui/rmlui/session.h>
 #include <stdexcept>
 
+#include <RmlUi/Core/Core.h>
 #include <RmlUi/Core/ElementDocument.h>
 #include <RmlUi/Core/Elements/ElementFormControlInput.h>
+#include <RmlUi/Core/Elements/ElementFormControlTextArea.h>
 #include <RmlUi/Core/Event.h>
 #include <RmlUi/Core/EventListener.h>
 #include <RmlUi/Core/Input.h>
 #include <RmlUi/Core/ScrollTypes.h>
+#include <RmlUi/Core/StringUtilities.h>
+#include <RmlUi/Core/SystemInterface.h>
 
 #include <algorithm>
 #include <string>
@@ -24,6 +28,7 @@ namespace CE::Tools::Console::Presentation {
         Rml::ElementDocument* document = nullptr;
         Rml::ElementFormControlInput* field = nullptr;
         Rml::Element* output = nullptr;
+        Rml::ElementFormControlTextArea* output_field = nullptr;
         Rml::Element* candidates = nullptr;
         std::string rendered;
         std::string completion_source;
@@ -37,7 +42,7 @@ namespace CE::Tools::Console::Presentation {
         bool follow_output = true;
         static constexpr const char* buttons[] = {
             "console-submit", "console-previous", "console-next", "console-complete", "console-help", "console-latest",
-            "console-close"
+            "console-copy-log", "console-close"
         };
 
         Rml::Element& element(const char* id) const {
@@ -57,10 +62,14 @@ namespace CE::Tools::Console::Presentation {
                 if (!field)
                     throw std::runtime_error("Console requires a native text input");
                 output = &element("console-output");
+                output_field = dynamic_cast<Rml::ElementFormControlTextArea*>(output);
+                if (output_field)
+                    output_field->SetAttribute("readonly", "readonly");
                 candidates = &element("console-suggestions");
                 if (auto* scope = document->GetElementById("console-scope"))
                     scope->SetInnerRML(escaped(model.scope()));
                 document->AddEventListener("keydown", this, true);
+                document->AddEventListener("textinput", this, true);
                 document->AddEventListener("mouseup", this, true);
                 field->AddEventListener("change", this);
                 candidates->AddEventListener("click", this);
@@ -85,6 +94,7 @@ namespace CE::Tools::Console::Presentation {
                 field->RemoveEventListener("change", this);
             }
             document->RemoveEventListener("keydown", this, true);
+            document->RemoveEventListener("textinput", this, true);
             document->RemoveEventListener("mouseup", this, true);
             if (candidates)
                 candidates->RemoveEventListener("click", this);
@@ -148,13 +158,13 @@ namespace CE::Tools::Console::Presentation {
             changing = true;
             field->SetValue(value);
             changing = false;
+            static_cast<void>(field->Focus(true));
             const auto characters = static_cast<int>(std::count_if(value.begin(), value.end(), [](unsigned char byte) {
                 return (byte & 0xc0) != 0x80;
             }));
             field->SetSelectionRange(characters, characters);
             if (show_suggestions)
                 suggestions();
-            static_cast<void>(field->Focus(true));
         }
 
         void cycle(int direction) {
@@ -207,12 +217,24 @@ namespace CE::Tools::Console::Presentation {
         }
 
         void refresh() {
-            if (!scroll_to_latest)
-                follow_output = output->GetScrollTop() + output->GetClientHeight() >= output->GetScrollHeight() - 2;
+            const auto previous_top = output->GetScrollTop();
+            const auto previous_left = output->GetScrollLeft();
+            int selection_start = 0, selection_end = 0;
+            Rml::String selected_text;
+            const bool output_focused = output_field && session.context().GetFocusElement() == output_field;
+            if (output_focused)
+                output_field->GetSelection(&selection_start, &selection_end, &selected_text);
+            if (!scroll_to_latest) {
+                follow_output = selection_start == selection_end &&
+                    output->GetScrollTop() + output->GetClientHeight() >= output->GetScrollHeight() - 2;
+            }
             const auto text = model.text();
             const bool changed = text != rendered;
             if (changed) {
-                output->SetInnerRML(output_markup(text));
+                if (output_field)
+                    output_field->SetValue(text);
+                else
+                    output->SetInnerRML(output_markup(text));
                 rendered = text;
             }
             if (changed || scroll_to_latest || suggestions_dirty)
@@ -221,6 +243,23 @@ namespace CE::Tools::Console::Presentation {
             if (suggestions_dirty) {
                 document->UpdateDocument();
                 suggestions_dirty = false;
+            }
+            if (changed && output_focused) {
+                if (!selected_text.empty()) {
+                    auto offset = static_cast<std::size_t>(Rml::StringUtilities::ConvertCharacterOffsetToByteOffset(text, selection_start));
+                    if (text.compare(offset, selected_text.size(), selected_text) != 0)
+                        offset = text.find(selected_text);
+                    if (offset != std::string::npos) {
+                        selection_start = Rml::StringUtilities::ConvertByteOffsetToCharacterOffset(text, static_cast<int>(offset));
+                        selection_end = selection_start + static_cast<int>(Rml::StringUtilities::LengthUTF8(selected_text));
+                    } else
+                        selection_end = selection_start;
+                }
+                output_field->SetSelectionRange(selection_start, selection_end);
+            }
+            if (changed && !scroll_to_latest && !follow_output) {
+                output->SetScrollTop(previous_top);
+                output->SetScrollLeft(previous_left);
             }
             if (scroll_candidate && selected_match >= 0)
                 if (auto* selected = candidates->GetChild(selected_match))
@@ -235,6 +274,12 @@ namespace CE::Tools::Console::Presentation {
         void ProcessEvent(Rml::Event& event) override {
             if (!input_selected || !visible || !session.owns_keyboard_focus())
                 return;
+            const bool command_event = event.GetTargetElement() == field;
+            const bool output_event = event.GetTargetElement() == output_field;
+            if (output_event && event.GetType() == "textinput") {
+                event.StopPropagation();
+                return;
+            }
             if (event.GetType() == "change" && !changing) {
                 auto value = field->GetValue();
                 if (value.size() > Model::command_bytes) {
@@ -252,10 +297,33 @@ namespace CE::Tools::Console::Presentation {
                 scroll_to_latest = false;
                 return;
             } else if (event.GetType() == "mouseup") {
+                for (auto* target = event.GetTargetElement(); target; target = target->GetParentNode())
+                    if (target == field || target == output)
+                        return;
                 static_cast<void>(field->Focus(true));
                 return;
             } else if (event.GetType() == "keydown") {
                 const auto key = event.GetParameter<int>("key_identifier", 0);
+                const bool control = event.GetParameter<int>("ctrl_key", 0) != 0;
+                const bool shift = event.GetParameter<int>("shift_key", 0) != 0;
+                if (output_event) {
+                    // RmlUi 6.3 text areas supply selection but do not enforce readonly.
+                    if (key == Rml::Input::KI_BACK || key == Rml::Input::KI_DELETE || key == Rml::Input::KI_DECIMAL ||
+                        key == Rml::Input::KI_RETURN || key == Rml::Input::KI_NUMPADENTER ||
+                        (control && (key == Rml::Input::KI_X || key == Rml::Input::KI_V)) ||
+                        (shift && key == Rml::Input::KI_INSERT)) {
+                        if (control && key == Rml::Input::KI_X) {
+                            Rml::String selected;
+                            output_field->GetSelection(nullptr, nullptr, &selected);
+                            if (!selected.empty())
+                                Rml::GetSystemInterface()->SetClipboardText(selected);
+                        }
+                        event.StopPropagation();
+                    }
+                    return;
+                }
+                if (!command_event)
+                    return;
                 if (key == Rml::Input::KI_RETURN || key == Rml::Input::KI_NUMPADENTER)
                     submit();
                 else if (key == Rml::Input::KI_UP || key == Rml::Input::KI_DOWN) {
@@ -266,14 +334,16 @@ namespace CE::Tools::Console::Presentation {
                         dismiss_suggestions();
                     }
                 } else if (key == Rml::Input::KI_TAB)
-                    cycle(event.GetParameter<int>("shift_key", 0) ? -1 : 1);
+                    cycle(shift ? -1 : 1);
                 else if (key == Rml::Input::KI_PRIOR || key == Rml::Input::KI_NEXT) {
                     scroll_to_latest = false;
                     output->SetScrollTop(output->GetScrollTop() + (key == Rml::Input::KI_PRIOR ? -1 : 1) *
                         std::max(20.0f, output->GetClientHeight() - 20.0f));
-                } else if (key == Rml::Input::KI_END && event.GetParameter<int>("ctrl_key", 0))
+                } else if (key == Rml::Input::KI_END && control) {
                     scroll_to_latest = true;
-                else
+                    refresh();
+                    return;
+                } else
                     return;
                 event.StopPropagation();
             } else if (event.GetType() == "click") {
@@ -304,6 +374,8 @@ namespace CE::Tools::Console::Presentation {
                     scroll_to_latest = true;
                 } else if (id == "console-latest")
                     scroll_to_latest = true;
+                else if (id == "console-copy-log")
+                    Rml::GetSystemInterface()->SetClipboardText(model.text());
                 else if (id == "console-close")
                     hide();
                 else {
