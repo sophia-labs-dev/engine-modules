@@ -41,6 +41,7 @@ namespace CE::Tools::Console::Presentation {
         bool visible = false, changing = false;
         bool input_selected = true;
         bool follow_output = true;
+        bool refreshing_output = false;
         static constexpr const char* buttons[] = {
             "console-submit", "console-previous", "console-next", "console-complete", "console-help", "console-latest",
             "console-copy-log", "console-close"
@@ -77,6 +78,7 @@ namespace CE::Tools::Console::Presentation {
                 field->AddEventListener("change", this);
                 candidates->AddEventListener("click", this);
                 output->AddEventListener("mousescroll", this);
+                output->AddEventListener("scroll", this);
                 for (const auto* id : buttons)
                     if (auto* button = document->GetElementById(id))
                         button->AddEventListener("click", this);
@@ -101,8 +103,10 @@ namespace CE::Tools::Console::Presentation {
             document->RemoveEventListener("mouseup", this, true);
             if (candidates)
                 candidates->RemoveEventListener("click", this);
-            if (output)
+            if (output) {
                 output->RemoveEventListener("mousescroll", this);
+                output->RemoveEventListener("scroll", this);
+            }
             for (const auto* id : buttons)
                 if (auto* button = document->GetElementById(id))
                     button->RemoveEventListener("click", this);
@@ -215,6 +219,11 @@ namespace CE::Tools::Console::Presentation {
         }
 
         void refresh() {
+            refreshing_output = true;
+            struct Reset {
+                bool& flag;
+                ~Reset() { flag = false; }
+            } reset{refreshing_output};
             const auto previous_top = output->GetScrollTop();
             const auto previous_left = output->GetScrollLeft();
             int selection_start = 0, selection_end = 0;
@@ -222,10 +231,6 @@ namespace CE::Tools::Console::Presentation {
             const bool output_focused = output_field && session.context().GetFocusElement() == output_field;
             if (output_focused)
                 output_field->GetSelection(&selection_start, &selection_end, &selected_text);
-            if (!scroll_to_latest) {
-                follow_output = selection_start == selection_end &&
-                    output->GetScrollTop() + output->GetClientHeight() >= output->GetScrollHeight() - 2;
-            }
             const auto text = model.text();
             const bool changed = text != rendered;
             if (changed) {
@@ -264,12 +269,21 @@ namespace CE::Tools::Console::Presentation {
                     selected->ScrollIntoView({Rml::ScrollAlignment::Nearest, Rml::ScrollAlignment::Nearest,
                         Rml::ScrollBehavior::Instant, Rml::ScrollParentage::Closest});
             scroll_candidate = false;
-            if (scroll_to_latest || (changed && follow_output))
+            if (scroll_to_latest)
+                follow_output = true;
+            if (follow_output)
                 output->SetScrollTop(output->GetScrollHeight());
             scroll_to_latest = false;
         }
 
         void ProcessEvent(Rml::Event& event) override {
+            if (event.GetType() == "scroll" && event.GetTargetElement() == output) {
+                if (!refreshing_output) {
+                    follow_output = output->GetScrollTop() + output->GetClientHeight() >= output->GetScrollHeight() - 2;
+                    scroll_to_latest = false;
+                }
+                return;
+            }
             if (!input_selected || !visible || !session.owns_keyboard_focus())
                 return;
             const bool command_event = event.GetTargetElement() == field;

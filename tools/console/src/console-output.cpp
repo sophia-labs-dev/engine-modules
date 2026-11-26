@@ -64,6 +64,13 @@ namespace CE::Tools::Console::Presentation {
             }
 
         protected:
+            void OnAttributeChange(const Rml::ElementAttributes& changed_attributes) override {
+                Rml::ElementFormControlTextArea::OnAttributeChange(changed_attributes);
+                // Format new text before the view measures its scroll height, rather than waiting for rendering.
+                if (changed_attributes.contains("value"))
+                    DirtyLayout();
+            }
+
             void OnRender() override {
                 Rml::ElementFormControlTextArea::OnRender();
 
