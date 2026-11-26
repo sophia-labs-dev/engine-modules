@@ -3,6 +3,7 @@
 #include <cheryl/tools/console/session.h>
 #include <cheryl/tools/console/parser.h>
 #include <cheryl/core/controls/input-record.h>
+#include <cheryl/core/logging/record-buffer.h>
 #include <optional>
 #include <span>
 #include <string>
@@ -24,6 +25,12 @@ namespace CE::Tools::Console::Presentation {
         virtual void close() noexcept = 0;
     };
 
+    /** Display filters apply to retained records without changing logger admission. */
+    struct LogFilter {
+        CE::Logging::Level minimum_level = CE::Logging::Level::info;
+        std::string include_logger, exclude_logger;
+    };
+
     struct Entry {
         std::uint64_t id;
         std::string line;
@@ -37,6 +44,7 @@ namespace CE::Tools::Console::Presentation {
         struct DisplayEntry {
             std::uint64_t request;
             std::string text;
+            std::chrono::system_clock::time_point time;
         };
         std::shared_ptr<Connection> client_;
         std::vector<Entry> entries_;
@@ -74,6 +82,13 @@ namespace CE::Tools::Console::Presentation {
         CE_CONSOLE_API virtual ~Model();
         Model(const Model&) = delete;
         Model& operator=(const Model&) = delete;
+        /** Retain an optional startup/history destination; call on the Model owner. */
+        CE_CONSOLE_API void set_log_buffer(std::shared_ptr<CE::Logging::RecordBuffer> buffer);
+        /** Case-insensitive logger substrings; empty matches all/none respectively.
+         * Invalid levels, UTF-8 or strings over Core::max_text leave the filter unchanged.
+         */
+        CE_CONSOLE_API bool set_log_filter(LogFilter filter);
+        CE_CONSOLE_API const LogFilter& log_filter() const noexcept;
         CE_CONSOLE_API bool submit(std::string_view line);
         CE_CONSOLE_API void pump();
         CE_CONSOLE_API void close() noexcept;

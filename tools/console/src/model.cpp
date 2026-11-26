@@ -30,6 +30,16 @@ namespace CE::Tools::Console::Presentation {
             std::pair<std::string_view, std::string_view>{"exit", "Close the application."},
             std::pair<std::string_view, std::string_view>{"find", "find <text> - Search command names and descriptions."},
             std::pair<std::string_view, std::string_view>{"help", "help [command] - List commands or show command usage."},
+            std::pair<std::string_view, std::string_view>{
+                "log_level", "log_level [trace|debug|info|warn|error|critical|off] - Filter retained engine logs by severity."
+            },
+            std::pair<std::string_view, std::string_view>{
+                "log_filter", "log_filter [logger substring] - Include matching logger names; \"\" clears."
+            },
+            std::pair<std::string_view, std::string_view>{
+                "log_exclude", "log_exclude [logger substring] - Hide matching logger names; \"\" clears."
+            },
+            std::pair<std::string_view, std::string_view>{"log_status", "Show retained engine log counts, filters, and capture loss."},
             std::pair<std::string_view, std::string_view>{"quit", "Close the application."}
         };
 
@@ -64,6 +74,14 @@ namespace CE::Tools::Console::Presentation {
             return std::ranges::search(text, search, [lower](char left, char right) {
                 return lower(static_cast<unsigned char>(left)) == lower(static_cast<unsigned char>(right));
             }).begin() != text.end();
+        }
+
+        constexpr std::array<std::string_view, 7> log_levels = {"trace", "debug", "info", "warn", "error", "critical", "off"};
+
+        bool visible(const CE::Logging::Record& record, const LogFilter& filter) {
+            return record.level >= filter.minimum_level && filter.minimum_level != CE::Logging::Level::off &&
+                   (filter.include_logger.empty() || contains(record.logger, filter.include_logger)) &&
+                   (filter.exclude_logger.empty() || !contains(record.logger, filter.exclude_logger));
         }
 
         Core::Checked<std::string> echo_text(std::string_view text, std::size_t offset) {
@@ -226,6 +244,9 @@ namespace CE::Tools::Console::Presentation {
             BindingEvent event;
             bool routed_toggle;
         };
+        std::shared_ptr<CE::Logging::RecordBuffer> log_buffer;
+        LogFilter log_filter;
+        std::uint64_t log_after = 0;
         Core::CommandBuffer buffer;
         Bindings bindings;
         std::vector<Stream> stream;
@@ -253,6 +274,24 @@ namespace CE::Tools::Console::Presentation {
 
     bool Model::accepting() const noexcept {
         return !closed_ && !live_->pumping && !live_->closing && !live_->close_requested && client_->session().accepting();
+    }
+
+    void Model::set_log_buffer(std::shared_ptr<CE::Logging::RecordBuffer> buffer) {
+        live_->log_buffer = std::move(buffer);
+        live_->log_after = 0;
+    }
+
+    bool Model::set_log_filter(LogFilter filter) {
+        if (filter.minimum_level < CE::Logging::Level::trace || filter.minimum_level > CE::Logging::Level::off ||
+            filter.include_logger.size() > Core::max_text || filter.exclude_logger.size() > Core::max_text ||
+            !Core::valid_utf8(filter.include_logger) || !Core::valid_utf8(filter.exclude_logger))
+            return false;
+        live_->log_filter = std::move(filter);
+        return true;
+    }
+
+    const LogFilter& Model::log_filter() const noexcept {
+        return live_->log_filter;
     }
 
     bool Model::reserved(std::string_view command) const {
@@ -343,7 +382,7 @@ namespace CE::Tools::Console::Presentation {
             output_trimmed_ = true;
         }
         display_bytes_ += text.size();
-        display_.push_back({request, std::move(text)});
+        display_.push_back({request, std::move(text), std::chrono::system_clock::now()});
     }
 
     bool Model::submit(std::string_view line) {
@@ -514,6 +553,50 @@ namespace CE::Tools::Console::Presentation {
                 refuse(line, {Core::Code::Arguments, line.size(), 0});
                 return false;
             }
+            if (command == "log_level" || command == "log_filter" || command == "log_exclude" || command == "log_status") {
+                if (count > (command == "log_status" ? 1u : 2u)) {
+                    refuse(line, {Core::Code::Arguments, line.size(), 0});
+                    return false;
+                }
+                auto filter = live_->log_filter;
+                if (count == 2) {
+                    const auto& argument = parsed->tokens[1];
+                    if (command == "log_level") {
+                        const auto level = std::ranges::find(log_levels, argument.text);
+                        if (level == log_levels.end()) {
+                            refuse(line, {Core::Code::Range, argument.offset, argument.length});
+                            return false;
+                        }
+                        filter.minimum_level = static_cast<CE::Logging::Level>(level - log_levels.begin());
+                    } else if (command == "log_filter")
+                        filter.include_logger = argument.text;
+                    else
+                        filter.exclude_logger = argument.text;
+                    if (!set_log_filter(std::move(filter))) {
+                        refuse(line, {Core::Code::Limit, argument.offset, argument.length});
+                        return false;
+                    }
+                }
+                std::string result = std::format(
+                    "log_level={} include=\"{}\" exclude=\"{}\"\n", log_levels[static_cast<std::size_t>(live_->log_filter.minimum_level)],
+                    display_text(live_->log_filter.include_logger), display_text(live_->log_filter.exclude_logger)
+                );
+                if (command == "log_status") {
+                    if (live_->log_buffer) {
+                        const auto snapshot = live_->log_buffer->snapshot(live_->log_after);
+                        const auto shown =
+                            std::ranges::count_if(snapshot.records, [&](const auto& record) { return visible(record, live_->log_filter); });
+                        result += std::format(
+                            "retained={} matching={} filtered={} dropped={} truncated={}\n", snapshot.records.size(), shown,
+                            snapshot.records.size() - shown, snapshot.dropped_records, snapshot.truncated_records
+                        );
+                        result += "Capture follows compiled and logger levels; file/stdio completion is independent.\n";
+                    } else
+                        result += "Engine log capture is not attached.\n";
+                }
+                write("] " + std::string{line} + '\n' + result);
+                return true;
+            }
             if (command == "toggleconsole") {
                 ++live_->toggles;
                 return true;
@@ -521,6 +604,8 @@ namespace CE::Tools::Console::Presentation {
             if (command == "clear") {
                 display_.clear();
                 display_bytes_ = 0;
+                if (live_->log_buffer)
+                    live_->log_after = live_->log_buffer->snapshot().latest_sequence;
                 output_trimmed_ = history_trimmed_ = false;
                 return true;
             }
@@ -1242,38 +1327,69 @@ namespace CE::Tools::Console::Presentation {
         std::string history;
         if (history_trimmed_)
             history = "[history truncated: oldest entries discarded at the count/byte limit]\n\n";
-        const std::size_t available = output_bytes - history.size() - notice_.size() - omitted.size();
+        const auto snapshot = live_->log_buffer ? live_->log_buffer->snapshot(live_->log_after) : CE::Logging::RecordSnapshot{};
+        std::string log_notice;
+        if (snapshot.dropped_records || snapshot.truncated_records)
+            log_notice = std::format("[engine log: {} dropped, {} truncated]\n", snapshot.dropped_records, snapshot.truncated_records);
+        const std::size_t available = output_bytes - history.size() - notice_.size() - omitted.size() - log_notice.size();
         std::vector<std::string> recent;
         std::size_t used = 0;
-        for (auto iterator = display_.rbegin(); iterator != display_.rend(); ++iterator) {
-            auto rendered = iterator->text;
-            if (iterator->request) {
-                const auto& entry = entries_[iterator->request - 1];
-                rendered = "] " + display_text(entry.line) + '\n';
-                if (entry.result.stage != Core::Stage::Succeeded)
-                    rendered += std::format("[{}]\n", stage_name(entry.result.stage));
-                if (entry.result.failure.code != Core::Code::None)
-                    rendered += std::format("Error: {} at UTF-8 bytes [{}, {})\n", code_name(entry.result.failure.code),
-                                            entry.result.failure.offset, entry.result.failure.offset + entry.result.failure.length);
-                if (entry.result.stage != Core::Stage::Queued) {
-                    std::string value;
-                    if (!value_text(value, entry.result.value, entry.schema, Core::max_output)) {
-                        value.resize(prefix_size(value, Core::max_output - value_omitted.size()));
-                        value += value_omitted;
-                    }
-                    rendered += value + "\n";
-                }
-            }
-            if (rendered.size() > available - used)
+        bool trimmed = false;
+        auto display = display_.rbegin();
+        auto record = snapshot.records.rbegin();
+        while (display != display_.rend() || record != snapshot.records.rend()) {
+            while (record != snapshot.records.rend() && !visible(*record, live_->log_filter))
+                ++record;
+            if (display == display_.rend() && record == snapshot.records.rend())
                 break;
+            std::string rendered;
+            if (record != snapshot.records.rend() && (display == display_.rend() || record->time > display->time)) {
+                rendered = std::format(
+                    "[{}][{}] {}\n", log_levels[static_cast<std::size_t>(record->level)], display_text(record->logger),
+                    display_text(record->message)
+                );
+                // Escaping control characters can expand a retained message substantially.
+                if (rendered.size() > Core::max_output) {
+                    rendered.resize(prefix_size(rendered, Core::max_output - 32));
+                    rendered += " [log display truncated]\n";
+                }
+                ++record;
+            } else {
+                rendered = display->text;
+                if (display->request) {
+                    const auto& entry = entries_[display->request - 1];
+                    rendered = "] " + display_text(entry.line) + '\n';
+                    if (entry.result.stage != Core::Stage::Succeeded)
+                        rendered += std::format("[{}]\n", stage_name(entry.result.stage));
+                    if (entry.result.failure.code != Core::Code::None)
+                        rendered += std::format(
+                            "Error: {} at UTF-8 bytes [{}, {})\n", code_name(entry.result.failure.code), entry.result.failure.offset,
+                            entry.result.failure.offset + entry.result.failure.length
+                        );
+                    if (entry.result.stage != Core::Stage::Queued) {
+                        std::string value;
+                        if (!value_text(value, entry.result.value, entry.schema, Core::max_output)) {
+                            value.resize(prefix_size(value, Core::max_output - value_omitted.size()));
+                            value += value_omitted;
+                        }
+                        rendered += value + "\n";
+                    }
+                }
+                ++display;
+            }
+            if (rendered.size() > available - used) {
+                trimmed = true;
+                break;
+            }
             used += rendered.size();
             recent.push_back(std::move(rendered));
         }
         std::string output;
-        output.reserve(history.size() + omitted.size() + used + notice_.size());
+        output.reserve(history.size() + omitted.size() + used + notice_.size() + log_notice.size());
         output += history;
-        if (output_trimmed_ || recent.size() != display_.size())
+        if (output_trimmed_ || trimmed)
             output += omitted;
+        output += log_notice;
         for (auto iterator = recent.rbegin(); iterator != recent.rend(); ++iterator)
             output += *iterator;
         output += notice_;
