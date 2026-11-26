@@ -38,9 +38,10 @@ background-color: #151a21; color: #eef5fc; border: 0px #151a21; }
 #console-command selection, #console-output selection { background-color: #385c83; color: #ffffff; }
 #console-submit { position: absolute; right: 0; top: 0; width: 70px; height: 26px; }
 #console-suggestions { display: none; position: absolute; left: 18px; right: 76px; top: 27px;
-box-sizing: border-box; max-height: 220px; overflow: auto; z-index: 10;
+box-sizing: border-box; max-height: 220px; overflow-x: hidden; overflow-y: auto; z-index: 10;
 background-color: #202832; color: #dce3eb; border: 1px #53667c; }
-.console-suggestion { padding: 4px 7px; white-space: nowrap; }
+.console-suggestion { display: block; box-sizing: border-box; width: 100%;
+padding: 4px 7px; line-height: 18px; white-space: nowrap; }
 .console-suggestion:hover, .console-suggestion.selected { background-color: #385c83; color: #ffffff; }
 #console-resize { position: absolute; right: 0; bottom: 0; width: 8px; height: 8px;
 border-right: 2px #929292; border-bottom: 2px #929292; cursor: resize; }

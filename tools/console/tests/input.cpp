@@ -302,6 +302,45 @@ namespace CE::Tools::Console {
         EXPECT_FALSE(fixture.view.visible());
     }
 
+    TEST(ConsoleInput, SuggestionsStayInOneScrollableColumn) {
+        Fixture fixture;
+        for (unsigned index = 0; index < 24; ++index)
+            ASSERT_TRUE(fixture.model.submit("alias suggestion_" + std::to_string(index) + " \"echo selected\""));
+        const auto matches = fixture.model.suggestions("sug");
+        ASSERT_EQ(matches.size(), Presentation::Model::suggestion_count);
+        EXPECT_FALSE(fixture.send({key(KeyboardKey::GraveAccent), key(KeyboardKey::GraveAccent, release)}));
+        EXPECT_FALSE(fixture.send({Events::Text{U's'}, Events::Text{U'u'}, Events::Text{U'g'}}));
+        auto* candidates = fixture.session.context().GetDocument(0)->GetElementById("console-suggestions");
+        ASSERT_NE(candidates, nullptr);
+        ASSERT_EQ(static_cast<std::size_t>(candidates->GetNumChildren()), matches.size());
+        for (const auto size : {Rml::Vector2i{1000, 800}, Rml::Vector2i{480, 300}, Rml::Vector2i{480, 220}}) {
+            fixture.session.set_view({size.x, size.y}, {size.x, size.y});
+            ASSERT_TRUE(fixture.session.context().Update());
+            fixture.view.update();
+            ASSERT_TRUE(fixture.session.context().Update());
+            EXPECT_LE(candidates->GetOffsetHeight(), 220);
+            EXPECT_GT(candidates->GetScrollHeight(), candidates->GetClientHeight());
+            EXPECT_LE(candidates->GetScrollWidth(), candidates->GetClientWidth());
+            EXPECT_GE(candidates->GetAbsoluteOffset().y, 0);
+            EXPECT_LE(candidates->GetAbsoluteOffset().y + candidates->GetOffsetHeight(), size.y);
+            for (int index = 1; index < candidates->GetNumChildren(); ++index) {
+                auto* previous = candidates->GetChild(index - 1);
+                auto* current = candidates->GetChild(index);
+                EXPECT_FLOAT_EQ(current->GetAbsoluteOffset().x, previous->GetAbsoluteOffset().x);
+                EXPECT_GE(current->GetAbsoluteOffset().y, previous->GetAbsoluteOffset().y + previous->GetOffsetHeight());
+            }
+        }
+        for (std::size_t index = 0; index < matches.size(); ++index) {
+            EXPECT_FALSE(fixture.send({key(KeyboardKey::Down), key(KeyboardKey::Down, release)}));
+            fixture.view.update();
+        }
+        EXPECT_GT(candidates->GetScrollTop(), 0);
+        EXPECT_EQ(fixture.field().GetValue(), fixture.model.complete("sug", matches.back()));
+        EXPECT_FALSE(fixture.send({key(KeyboardKey::Escape), key(KeyboardKey::Escape, release)}));
+        EXPECT_FALSE(fixture.view.visible());
+        EXPECT_EQ(candidates->GetNumChildren(), 0);
+    }
+
     TEST(ConsoleInput, CustomDocumentNeedsOnlyOutputPromptAndSuggestions) {
         Presentation::ViewOptions options;
         options.document = R"rml(<rml><head><style>
