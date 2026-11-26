@@ -30,7 +30,7 @@ namespace CE::Tools::Console {
                 return fail(Code::Limit);
             if (schema.integer_min > schema.integer_max || !valid_utf8(schema.unit))
                 return fail(Code::Schema);
-            if ((schema.type != Type::Scalar && !schema.unit.empty()) ||
+            if ((schema.type != Type::Scalar && (!schema.unit.empty() || schema.unit_optional)) ||
                 (schema.type != Type::Handle && !schema.domain.empty())) return fail(Code::Schema);
             switch (schema.type) {
             case Type::Record:

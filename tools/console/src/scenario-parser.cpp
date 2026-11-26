@@ -59,8 +59,8 @@ namespace CE::Tools::Console::Scenario {
                 result = Value::integer(*parsed); break;
             }
             case Type::Scalar: {
-                if (!text.ends_with(schema.unit)) return std::unexpected(error(Code::Type, line));
-                text.remove_suffix(schema.unit.size());
+                if (text.ends_with(schema.unit)) text.remove_suffix(schema.unit.size());
+                else if (!schema.unit_optional) return std::unexpected(error(Code::Type, line));
                 auto parsed = number<double>(text, line); if (!parsed) return std::unexpected(parsed.error());
                 result = Value::scalar(*parsed); break;
             }

@@ -35,8 +35,8 @@ namespace CE::Tools::Console {
                 value = Value::integer(*checked); break;
             }
             case Type::Scalar: {
-                if (!text.ends_with(schema.unit)) return std::unexpected(at(Code::Type, token));
-                text.remove_suffix(schema.unit.size());
+                if (text.ends_with(schema.unit)) text.remove_suffix(schema.unit.size());
+                else if (!schema.unit_optional) return std::unexpected(at(Code::Type, token));
                 const auto checked = number<double>(text, token);
                 if (!checked) return std::unexpected(checked.error());
                 value = Value::scalar(*checked); break;

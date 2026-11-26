@@ -101,6 +101,39 @@ TEST(ConsoleScenario, RunsExactRetryAndStrictLiteral) {
     EXPECT_EQ(session.retained(), 1u);
 }
 
+TEST(ConsoleScenario, ScalarExpectationsUseDeclaredUnitPolicy) {
+    class ScalarWork final : public Core::Work {
+    public:
+        void step() noexcept override {
+            result.value = Core::Value::scalar(120);
+            result.stage = Core::Stage::Succeeded;
+        }
+        void close() noexcept override { result.stage = Core::Stage::Cancelled; }
+    };
+    for (const bool optional : {false, true}) {
+        Fixture fixture;
+        Core::Descriptor descriptor;
+        descriptor.name = "rate"; descriptor.domain = "test"; descriptor.rights = 1;
+        descriptor.result.type = Core::Type::Scalar;
+        descriptor.result.unit = "fps";
+        descriptor.result.unit_optional = optional;
+        const auto registration = fixture.registry.add<>(descriptor, [](const auto&) { return std::make_shared<ScalarWork>(); });
+        ASSERT_TRUE(registration);
+        for (const auto* value : {"120fps", "120"}) {
+            const auto script = std::string("script.version 1\nfixture.load unit\nrate -> result\nexpect $result == ") + value + "\nfinish\n";
+            auto plan = Scenario::prepare(fixture.registry, fixture.context, script);
+            EXPECT_EQ(static_cast<bool>(plan), optional || std::string_view{value}.ends_with("fps"));
+            if (plan) {
+                Core::Session session(fixture.context);
+                Scenario::Run run(*plan, fixture.registry, session);
+                EXPECT_EQ(finish(run), Scenario::Disposition::Passed);
+            }
+        }
+        EXPECT_FALSE(Scenario::prepare(fixture.registry, fixture.context,
+            "script.version 1\nfixture.load unit\nrate -> result\nexpect $result == 120ms\nfinish\n"));
+    }
+}
+
 TEST(ConsoleScenario, WrongAssertionFailsWithoutRollback) {
     Fixture fixture;
     auto plan = Scenario::prepare(fixture.registry, fixture.context,

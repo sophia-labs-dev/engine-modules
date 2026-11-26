@@ -21,6 +21,7 @@ namespace CE::Tools::Console::Runtime {
             Schema result;
             result.type = Type::Scalar;
             result.unit = unit;
+            result.unit_optional = true;
             return result;
         }
         Schema enumeration(std::vector<std::string> choices) {

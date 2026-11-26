@@ -154,7 +154,7 @@ namespace CE::Tools::Console::Presentation {
             case Boolean: return "boolean";
             case Unsigned: return std::format("unsigned [0, {}] {}", schema.unsigned_max, schema.unit);
             case Integer: return std::format("integer [{}, {}] {}", schema.integer_min, schema.integer_max, schema.unit);
-            case Scalar: return "scalar " + schema.unit;
+            case Scalar: return "scalar " + schema.unit + (schema.unit_optional ? " (unit suffix optional)" : "");
             case Text: return std::format("UTF-8 text ({} bytes)", schema.text_limit);
             case Handle: return "handle/alias: " + schema.domain;
             case Record: return "record";

@@ -213,6 +213,37 @@ namespace CE::Tools::Console {
             [](const Context&, bool, std::uint64_t, std::int64_t, double, Enum, Handle) { return std::make_shared<Echo>("bad"); });
         ASSERT_FALSE(duplicate); EXPECT_EQ(duplicate.error().code, Code::Duplicate);
     }
+    TEST(ConsoleCore, OptionalScalarUnitsPreserveStrictSchemas) {
+        Authority authority;
+        const auto context = authority.issue(1);
+        for (const bool optional : {false, true}) {
+            Registry registry;
+            auto scalar = primitive(Type::Scalar);
+            scalar.unit = "fps";
+            scalar.unit_optional = optional;
+            Descriptor descriptor{"rate", "Sets a rate.", "test", Kind::Setting, Timing::OwnerImmediate,
+                1, {{"value", scalar}}, primitive(Type::Text)};
+            auto registration = registry.add<double>(descriptor, [](const Context&, double) {
+                return std::make_shared<Echo>("ok");
+            });
+            ASSERT_TRUE(registration);
+            const auto typed = registry.bind("rate", {Value::scalar(120.5)}, context);
+            const auto suffixed = bind_text(registry, context, "rate 120.5fps");
+            ASSERT_TRUE(typed);
+            ASSERT_TRUE(suffixed);
+            EXPECT_TRUE(typed->same_body(*suffixed));
+            for (const auto* line : {"rate 120.5", "rate value=120.5", "rate 1.205e2"}) {
+                const auto plain = bind_text(registry, context, line);
+                EXPECT_EQ(static_cast<bool>(plain), optional) << line;
+                if (plain) EXPECT_TRUE(typed->same_body(*plain));
+            }
+            for (const auto* line : {"rate 120ms", "rate 120fpsjunk", "rate fps", "rate nan", "rate inffps", "rate 1e999"})
+                EXPECT_FALSE(bind_text(registry, context, line)) << line;
+        }
+        auto invalid = primitive(Type::Unsigned);
+        invalid.unit_optional = true;
+        EXPECT_FALSE(validate_schema(invalid));
+    }
     TEST(ConsoleCore, CompletionAndDiscoveryArePureAndScoped) {
         Authority authority;
         auto trusted = authority.issue(1), ordinary = authority.issue(0);

@@ -214,10 +214,13 @@ namespace CE::Tools::Console {
         ASSERT_EQ(result.stage, Stage::Succeeded);
         EXPECT_EQ(std::get<double>(result.value.data), 0);
         const auto text = bind_text(console.registry, console.context, "engine.fps_max.set 120");
+        const auto suffixed = bind_text(console.registry, console.context, "engine.fps_max.set 120fps");
         const auto typed = console.registry.bind("engine.fps_max.set", {Value::scalar(120)}, console.context);
         ASSERT_TRUE(text);
+        ASSERT_TRUE(suffixed);
         ASSERT_TRUE(typed);
         EXPECT_TRUE(text->same_body(*typed));
+        EXPECT_TRUE(suffixed->same_body(*typed));
         const auto previous = settings.snapshot();
         ASSERT_TRUE(console.session.submit(20, *typed));
         EXPECT_EQ(settings.snapshot().frame_pacing_revision, previous.frame_pacing_revision);
@@ -235,6 +238,11 @@ namespace CE::Tools::Console {
         result = console.execute("engine.simulation.step_ms.set 8");
         EXPECT_EQ(result.stage, Stage::Succeeded);
         EXPECT_EQ(settings.snapshot().timing.fixed_step, std::chrono::milliseconds{8});
+        const auto bare_duration = bind_text(console.registry, console.context, "engine.simulation.step_ms.set 8");
+        const auto suffixed_duration = bind_text(console.registry, console.context, "engine.simulation.step_ms.set 8ms");
+        ASSERT_TRUE(bare_duration);
+        ASSERT_TRUE(suffixed_duration);
+        EXPECT_TRUE(bare_duration->same_body(*suffixed_duration));
         result = console.execute("engine.simulation.interval_ms.set 0");
         EXPECT_EQ(result.stage, Stage::Succeeded);
         EXPECT_EQ(settings.snapshot().timing.variable_interval, Engine::Simulation::Clock::duration::zero());

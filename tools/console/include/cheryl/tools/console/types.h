@@ -77,6 +77,7 @@ namespace CE::Tools::Console {
         std::vector<Schema> children;
         std::size_t count = max_arguments;
         std::size_t text_limit = max_text;
+        bool unit_optional = false; // Scalar text may omit the declared unit when enabled.
         bool operator==(const Schema&) const = default;
     };
     struct Argument {
