@@ -4,6 +4,7 @@
 #include <cheryl/tools/console/parser.h>
 #include <cheryl/core/controls/input-record.h>
 #include <cheryl/core/logging/record-buffer.h>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -59,7 +60,8 @@ namespace CE::Tools::Console::Presentation {
         bool closed_ = false, history_trimmed_ = false, output_trimmed_ = false;
 
         void remember(std::string_view line);
-        void write(std::string text, std::uint64_t request = 0);
+        void write(std::string text, std::uint64_t request = 0, bool error = false);
+        void emit_output(std::string_view text, bool error);
         void refuse(std::string_view line, Core::Failure failure);
         void refresh();
         bool reserved(std::string_view command) const;
@@ -84,6 +86,8 @@ namespace CE::Tools::Console::Presentation {
         Model& operator=(const Model&) = delete;
         /** Retain an optional startup/history destination; call on the Model owner. */
         CE_CONSOLE_API void set_log_buffer(std::shared_ptr<CE::Logging::RecordBuffer> buffer);
+        /** Retain a future command-output destination; empty disconnects it. */
+        CE_CONSOLE_API void set_output_sink(std::function<void(std::string_view text, bool error)> sink);
         /** Case-insensitive logger substrings; empty matches all/none respectively.
          * Invalid levels, UTF-8 or strings over Core::max_text leave the filter unchanged.
          */
@@ -120,3 +124,16 @@ namespace CE::Tools::Console::Presentation {
     CE_CONSOLE_API std::string_view stage_name(Core::Stage stage) noexcept;
     CE_CONSOLE_API std::string_view code_name(Core::Code code) noexcept;
 }
+
+/**
+ * @fn void CE::Tools::Console::Presentation::Model::set_output_sink(std::function<void(std::string_view text, bool error)> sink)
+ * @details Call on the Model owner. The retained callback runs synchronously on
+ * that owner for future command echoes, help, refusals and completed results;
+ * error is true for refusals and unsuccessful results. Logger and captured stdio
+ * records are never forwarded. Attaching a sink does not replay retained output.
+ * The text view is valid only for the callback. Borrowed captures must outlive the
+ * Model or be disconnected first. A thrown exception disables the sink without
+ * escaping into the caller. Nested emission is suppressed; submit and pump reject
+ * callback reentry. The callback may replace/disconnect the sink or request close,
+ * but must not otherwise reenter or destroy the Model.
+ */

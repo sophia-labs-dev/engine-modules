@@ -1,7 +1,7 @@
 cheryl_add_test_aggregate(tests-console OWNER)
 set(CHERYL_TEST_AGGREGATE tests-console)
 cheryl_add_test_suite(tests-console-core
-    SOURCES core.cpp lifetime.cpp setting.cpp input.cpp model.cpp logging.cpp
+    SOURCES core.cpp lifetime.cpp setting.cpp input.cpp model.cpp logging.cpp stdio-model.cpp
         command-buffer.cpp bindings.cpp button.cpp model-bindings.cpp
     LIBRARIES Cheryl::Console)
 cheryl_add_test_suite(tests-console-scenarios

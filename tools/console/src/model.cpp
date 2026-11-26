@@ -214,6 +214,42 @@ namespace CE::Tools::Console::Presentation {
             return complete;
         }
 
+        std::string result_text(const Entry& entry) {
+            constexpr std::string_view omitted = "\n[value truncated at byte limit; retained typed result remains owned]";
+            std::string rendered;
+            if (entry.result.stage != Core::Stage::Succeeded)
+                rendered += std::format("[{}]\n", stage_name(entry.result.stage));
+            if (entry.result.failure.code != Core::Code::None)
+                rendered += std::format(
+                    "Error: {} at UTF-8 bytes [{}, {})\n", code_name(entry.result.failure.code), entry.result.failure.offset,
+                    entry.result.failure.offset + entry.result.failure.length
+                );
+            if (entry.result.stage != Core::Stage::Queued) {
+                std::string value;
+                if (!value_text(value, entry.result.value, entry.schema, Core::max_output)) {
+                    value.resize(prefix_size(value, Core::max_output - omitted.size()));
+                    value += omitted;
+                }
+                rendered += value + '\n';
+            }
+            return rendered;
+        }
+
+        std::string stream_text(std::string_view text) {
+            if (!Core::valid_utf8(text))
+                return "[invalid UTF-8]";
+            std::string rendered;
+            while (!text.empty()) {
+                const auto whitespace = text.find_first_of("\n\r\t");
+                rendered += display_text(text.substr(0, whitespace));
+                if (whitespace == std::string_view::npos)
+                    break;
+                rendered += text[whitespace];
+                text.remove_prefix(whitespace + 1);
+            }
+            return rendered;
+        }
+
         std::string quote(std::string_view token) {
             if (token.find_first_of(" \t\"'\\;/") == std::string_view::npos)
                 return std::string{token};
@@ -245,6 +281,7 @@ namespace CE::Tools::Console::Presentation {
             bool routed_toggle;
         };
         std::shared_ptr<CE::Logging::RecordBuffer> log_buffer;
+        std::shared_ptr<std::function<void(std::string_view, bool)>> output_sink;
         LogFilter log_filter;
         std::uint64_t log_after = 0;
         Core::CommandBuffer buffer;
@@ -260,6 +297,7 @@ namespace CE::Tools::Console::Presentation {
         std::uint64_t toggles = 0;
         bool console_lane = false, buffering = false;
         bool pumping = false, closing = false, close_requested = false, release_requested = false;
+        bool emitting_output = false;
         static constexpr std::size_t pending_limit = 1024;
     };
 
@@ -273,12 +311,32 @@ namespace CE::Tools::Console::Presentation {
     Model::~Model() { close(); }
 
     bool Model::accepting() const noexcept {
-        return !closed_ && !live_->pumping && !live_->closing && !live_->close_requested && client_->session().accepting();
+        return !closed_ && !live_->pumping && !live_->emitting_output && !live_->closing && !live_->close_requested &&
+               client_->session().accepting();
     }
 
     void Model::set_log_buffer(std::shared_ptr<CE::Logging::RecordBuffer> buffer) {
         live_->log_buffer = std::move(buffer);
         live_->log_after = 0;
+    }
+
+    void Model::set_output_sink(std::function<void(std::string_view, bool)> sink) {
+        live_->output_sink = sink ? std::make_shared<std::function<void(std::string_view, bool)>>(std::move(sink)) : nullptr;
+    }
+
+    void Model::emit_output(std::string_view text, bool error) {
+        if (!live_->output_sink || live_->emitting_output)
+            return;
+        live_->emitting_output = true;
+        try {
+            // Keep both callable and text alive when the callback disconnects itself.
+            const auto sink = live_->output_sink;
+            const std::string owned{text};
+            (*sink)(owned, error);
+        } catch (...) {
+            live_->output_sink = {};
+        }
+        live_->emitting_output = false;
     }
 
     bool Model::set_log_filter(LogFilter filter) {
@@ -372,10 +430,10 @@ namespace CE::Tools::Console::Presentation {
                                    failure.offset + failure.length), 8192);
         if (line.size() > command_bytes)
             append(message, "[command exceeds capacity]\n", 8192);
-        write(std::move(message));
+        write(std::move(message), 0, true);
     }
 
-    void Model::write(std::string text, std::uint64_t request) {
+    void Model::write(std::string text, std::uint64_t request, bool error) {
         while (!display_.empty() && (display_.size() >= 512 || display_bytes_ + text.size() > output_bytes)) {
             display_bytes_ -= display_.front().text.size();
             display_.erase(display_.begin());
@@ -383,6 +441,12 @@ namespace CE::Tools::Console::Presentation {
         }
         display_bytes_ += text.size();
         display_.push_back({request, std::move(text), std::chrono::system_clock::now()});
+        if (!live_->output_sink)
+            return;
+        if (request)
+            emit_output("] " + display_text(display_.back().text) + '\n', error);
+        else
+            emit_output(display_.back().text, error);
     }
 
     bool Model::submit(std::string_view line) {
@@ -391,13 +455,16 @@ namespace CE::Tools::Console::Presentation {
             return false;
         }
         if (!accepting() || live_->pumping) {
-            refuse(line, {live_->pumping ? Core::Code::Reentrant : Core::Code::Expired});
+            refuse(line, {live_->pumping || live_->emitting_output ? Core::Code::Reentrant : Core::Code::Expired});
             return false;
         }
         if (trimmed(line).empty())
             return true;
         remember(line);
-        return run(line, false);
+        const auto accepted = run(line, false);
+        if (live_->close_requested)
+            close();
+        return accepted;
     }
 
     bool Model::run(std::string_view text, bool streamed, std::uint64_t source, bool cleanup) {
@@ -723,7 +790,7 @@ namespace CE::Tools::Console::Presentation {
         }
         if (entries_.size() >= Core::max_requests || next_id_ == std::numeric_limits<std::uint64_t>::max()) {
             refuse(line, {Core::Code::Capacity});
-            write("Request capacity reached; retained IDs are never evicted. Create a new Model for a fresh session.\n");
+            write("Request capacity reached; retained IDs are never evicted. Create a new Model for a fresh session.\n", 0, true);
             return false;
         }
         Live::Stream scheduled{*bound, std::string{line}, false, 0, next_id_, {}};
@@ -747,9 +814,12 @@ namespace CE::Tools::Console::Presentation {
 
     void Model::refresh() {
         for (auto& entry : entries_) {
+            const auto completed = Core::terminal(entry.result.stage);
             const auto result = client_->session().lookup(entry.id);
             if (result)
                 entry.result = **result;
+            if (!completed && Core::terminal(entry.result.stage) && live_->output_sink)
+                emit_output(result_text(entry), entry.result.stage != Core::Stage::Succeeded);
         }
     }
     void Model::pump_stream() {
@@ -810,7 +880,7 @@ namespace CE::Tools::Console::Presentation {
                 }
             }
             if ((*result)->stage != Core::Stage::Succeeded) {
-                write("] " + display_text(pending.line) + "\n[" + std::string{stage_name((*result)->stage)} + "]\n");
+                write("] " + display_text(pending.line) + "\n[" + std::string{stage_name((*result)->stage)} + "]\n", 0, true);
                 if ((*result)->failure.code != Core::Code::None)
                     refuse({}, (*result)->failure);
             } else if (!pending.request.descriptor().name.starts_with('+') && !pending.request.descriptor().name.starts_with('-')) {
@@ -834,7 +904,7 @@ namespace CE::Tools::Console::Presentation {
     }
 
     void Model::pump() {
-        if (live_->pumping) {
+        if (live_->pumping || live_->emitting_output) {
             refuse({}, {Core::Code::Reentrant});
             return;
         }
@@ -985,7 +1055,7 @@ namespace CE::Tools::Console::Presentation {
     void Model::handle_bindings(std::span<const CE::Input::Events::Record> records, bool admitted, bool console_selected) {
         if (closed_)
             return;
-        if (live_->pumping) {
+        if (live_->pumping || live_->emitting_output) {
             refuse({}, {Core::Code::Reentrant});
             return;
         }
@@ -1139,7 +1209,7 @@ namespace CE::Tools::Console::Presentation {
     void Model::close() noexcept {
         if (closed_ || live_->closing)
             return;
-        if (live_->pumping) {
+        if (live_->pumping || live_->emitting_output) {
             live_->close_requested = true;
             return;
         }
@@ -1180,6 +1250,11 @@ namespace CE::Tools::Console::Presentation {
         if (notice_.size() >= 16384 - 64) {
             notice_.resize(prefix_size(notice_, 16384 - 64));
             notice_ += "\n[help truncated at byte limit]\n";
+        }
+        if (!live_->buffering) {
+            emit_output(notice_, false);
+            if (live_->close_requested && !live_->pumping)
+                close();
         }
     }
 
@@ -1323,7 +1398,6 @@ namespace CE::Tools::Console::Presentation {
 
     std::string Model::text() const {
         constexpr std::string_view omitted = "[output truncated: showing recent entries; retained typed results remain owned]\n\n";
-        constexpr std::string_view value_omitted = "\n[value truncated at byte limit; retained typed result remains owned]";
         std::string history;
         if (history_trimmed_)
             history = "[history truncated: oldest entries discarded at the count/byte limit]\n\n";
@@ -1344,14 +1418,15 @@ namespace CE::Tools::Console::Presentation {
                 break;
             std::string rendered;
             if (record != snapshot.records.rend() && (display == display_.rend() || record->time > display->time)) {
-                rendered = std::format(
+                const bool structured = record->source == CE::Logging::RecordSource::Logger;
+                rendered = structured ? std::format(
                     "[{}][{}] {}\n", log_levels[static_cast<std::size_t>(record->level)], display_text(record->logger),
                     display_text(record->message)
-                );
+                ) : stream_text(record->message);
                 // Escaping control characters can expand a retained message substantially.
                 if (rendered.size() > Core::max_output) {
                     rendered.resize(prefix_size(rendered, Core::max_output - 32));
-                    rendered += " [log display truncated]\n";
+                    rendered += structured ? " [log display truncated]\n" : " [log display truncated]";
                 }
                 ++record;
             } else {
@@ -1359,21 +1434,7 @@ namespace CE::Tools::Console::Presentation {
                 if (display->request) {
                     const auto& entry = entries_[display->request - 1];
                     rendered = "] " + display_text(entry.line) + '\n';
-                    if (entry.result.stage != Core::Stage::Succeeded)
-                        rendered += std::format("[{}]\n", stage_name(entry.result.stage));
-                    if (entry.result.failure.code != Core::Code::None)
-                        rendered += std::format(
-                            "Error: {} at UTF-8 bytes [{}, {})\n", code_name(entry.result.failure.code), entry.result.failure.offset,
-                            entry.result.failure.offset + entry.result.failure.length
-                        );
-                    if (entry.result.stage != Core::Stage::Queued) {
-                        std::string value;
-                        if (!value_text(value, entry.result.value, entry.schema, Core::max_output)) {
-                            value.resize(prefix_size(value, Core::max_output - value_omitted.size()));
-                            value += value_omitted;
-                        }
-                        rendered += value + "\n";
-                    }
+                    rendered += result_text(entry);
                 }
                 ++display;
             }
