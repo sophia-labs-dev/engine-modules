@@ -9,6 +9,7 @@
 #include <assets/resources/resource-provider.h>
 #include <assets/resources/shader-asset-builder.h>
 #include <assets/submission/draw2d.h>
+#include <assets/submission/tile-grid2d.h>
 #include <assets/types/2d/unicode-text.h>
 #include <assets/types/2d/graphic.h>
 #include <assets/types/2d/ffont.h>
@@ -575,6 +576,60 @@ TEST(native_opengl, builtin_materials) {
     EXPECT_THROW(
         static_cast<void>(builder->build_builtin_material(Kind::SolidColor, Blend::StraightAlpha)), CE::Exceptions::failed_operation
     );
+}
+
+TEST(native_opengl, tile_grid_material) {
+    if (!native_checks_requested())
+        GTEST_SKIP() << "Set CHERYL_NATIVE_GL_TESTS=1 with a real GLFW display to run native acceptance";
+    auto engine = CE::Application::GLFWOpenGL::make_context(small_window());
+    auto& renderer = dynamic_cast<CE::Rendering::OpenGL::Renderer&>(engine->renderer());
+    auto& resources = engine->resources();
+    renderer.initialize();
+    renderer.set_viewport({64, 64});
+    renderer.set_clear_colour(0, 0, 0, 1);
+    using Kind = CE::Rendering::Materials::Builtin2D;
+    using Blend = CE::Rendering::Pipelines::Blend;
+    namespace Submit = CE::Rendering::Submission;
+    std::array<std::shared_ptr<const CE::Rendering::Resources::Material>, 2> retained;
+    std::array<GLuint, 2> programs{};
+    for (const auto blend : {Blend::StraightAlpha, Blend::PremultipliedAlpha}) {
+        const bool premultiplied = blend == Blend::PremultipliedAlpha;
+        const auto material = CE::Assets::Shaders::build_builtin_material(resources, Kind::TexturedWorldColor, blend);
+        ASSERT_TRUE(material);
+        retained[premultiplied ? 1 : 0] = material;
+        EXPECT_EQ(CE::Assets::Shaders::build_builtin_material(resources, Kind::TexturedWorldColor, blend), material);
+        const auto image = resources.create_image({
+            {2, 1}, premultiplied ? std::vector<unsigned char>{255, 0, 0, 255, 64, 32, 128, 128}
+                                  : std::vector<unsigned char>{255, 0, 0, 255, 128, 64, 255, 128}
+        });
+        const std::array<Submit::TileGridCell, 1> cells{{
+            {1, premultiplied ? glm::vec4{0.25f, 0.5f, 0.125f, 0.5f} : glm::vec4{0.5f, 1, 0.25f, 0.5f}}
+        }};
+        const auto prepared = Submit::prepare_tile_grid({{1, 1}, {16, 16}, {32, 32}}, {{0, 0}, {1, 1}, {0, 0}, 1, 2}, {2, 1}, cells);
+        const auto grid = Submit::upload_tile_grid(prepared, image, material, resources);
+        CE::Rendering::DrawStyle2D style;
+        style.alpha = 0.5f;
+        CE::Rendering::Frame frame;
+        {
+            CE::Rendering::FrameWriter writer(frame);
+            auto pass = writer.begin_pass(glm::ortho(0.0f, 64.0f, 0.0f, 64.0f), glm::translate(glm::mat4{1}, glm::vec3{16, -12, 0}));
+            const Submit::Context2D context{pass.semantics(), pass.parameters(), pass.constraints()};
+            pass.add(Submit::resolve_tile_grid(grid, {{8, 52}, {0, 0, 16, 16}}, style, context));
+        }
+        const auto pixel = draw_pixel(renderer, frame);
+        EXPECT_NEAR(pixel[0], 8, 1);
+        EXPECT_NEAR(pixel[1], 8, 1);
+        EXPECT_NEAR(pixel[2], 8, 1);
+        EXPECT_EQ(pixel[3], 255);
+        std::array<unsigned char, 4> outside{};
+        glReadPixels(48, 48, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, outside.data());
+        EXPECT_EQ(outside, (std::array<unsigned char, 4>{0, 0, 0, 255}));
+        GLint program = 0;
+        glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+        programs[premultiplied ? 1 : 0] = static_cast<GLuint>(program);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    }
+    EXPECT_NE(programs[0], programs[1]);
 }
 
 TEST(native_opengl, asset_materials) {

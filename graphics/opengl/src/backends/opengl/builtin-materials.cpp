@@ -74,6 +74,46 @@ void main() {
     out_Color = texture(mytexture, v_texcoord) * in_Alpha;
 }
 )GLSL";
+
+        constexpr auto world_color_vertex_source = R"GLSL(#version 330 core
+uniform mat4 projectionMatrix;
+uniform mat4 viewMatrix;
+uniform mat4 modelMatrix;
+uniform float in_Scale;
+layout(location = 0) in vec3 in_Position;
+layout(location = 1) in vec2 in_Texcoord;
+layout(location = 2) in vec4 in_Color;
+out vec2 v_texcoord;
+out vec4 v_color;
+void main() {
+    gl_Position = projectionMatrix * viewMatrix * modelMatrix * vec4(in_Position * in_Scale, 1.0);
+    v_texcoord = in_Texcoord;
+    v_color = in_Color;
+}
+)GLSL";
+
+        constexpr auto world_color_fragment_source = R"GLSL(#version 330 core
+uniform sampler2D mytexture;
+uniform float in_Alpha;
+in vec2 v_texcoord;
+in vec4 v_color;
+out vec4 out_Color;
+void main() {
+    vec4 color = texture(mytexture, v_texcoord) * v_color;
+    out_Color = vec4(color.rgb, color.a * in_Alpha);
+}
+)GLSL";
+
+        constexpr auto premultiplied_world_color_fragment_source = R"GLSL(#version 330 core
+uniform sampler2D mytexture;
+uniform float in_Alpha;
+in vec2 v_texcoord;
+in vec4 v_color;
+out vec4 out_Color;
+void main() {
+    out_Color = texture(mytexture, v_texcoord) * v_color * in_Alpha;
+}
+)GLSL";
     }
 
     std::shared_ptr<const CE::Rendering::Resources::Material>
@@ -92,6 +132,7 @@ void main() {
                 textured = false;
                 break;
             case CE::Rendering::Materials::Builtin2D::TexturedColor:
+            case CE::Rendering::Materials::Builtin2D::TexturedWorldColor:
                 textured = true;
                 break;
             case CE::Rendering::Materials::Builtin2D::Textured:
@@ -102,17 +143,24 @@ void main() {
             default:
                 throw Exceptions::invalid_args(CE_HERE, "Unknown built-in 2D material");
         }
-        const bool premultiplied = !colored && blend == CE::Rendering::Pipelines::Blend::PremultipliedAlpha;
-        const std::string name = !colored   ? premultiplied ? "textured-2d-premultiplied" : "textured-2d"
-                                 : textured ? "textured-color-2d"
-                                            : "solid-color-2d";
+        const bool world_color = kind == CE::Rendering::Materials::Builtin2D::TexturedWorldColor;
+        const bool transformed = !colored || world_color;
+        const bool premultiplied = transformed && blend == CE::Rendering::Pipelines::Blend::PremultipliedAlpha;
+        const std::string name = world_color ? premultiplied ? "textured-world-color-2d-premultiplied" : "textured-world-color-2d"
+                                 : !colored  ? premultiplied ? "textured-2d-premultiplied" : "textured-2d"
+                                 : textured  ? "textured-color-2d"
+                                             : "solid-color-2d";
         const CE::Assets::Shaders::ProgramRecipe program_recipe{
             "cheryl.opengl:" + name,
-            {{CE::Assets::Shaders::Stage::Vertex, "builtin/" + name + ".vert", colored ? vertex_source : image_vertex_source},
+            {{CE::Assets::Shaders::Stage::Vertex, "builtin/" + name + ".vert",
+              world_color ? world_color_vertex_source
+              : colored   ? vertex_source
+                          : image_vertex_source},
              {CE::Assets::Shaders::Stage::Fragment, "builtin/" + name + ".frag",
-              !colored   ? premultiplied ? premultiplied_image_fragment_source : image_fragment_source
-              : textured ? textured_source
-                         : solid_source}}
+              world_color ? premultiplied ? premultiplied_world_color_fragment_source : world_color_fragment_source
+              : !colored  ? premultiplied ? premultiplied_image_fragment_source : image_fragment_source
+              : textured  ? textured_source
+                          : solid_source}}
         };
         CE::Assets::Shaders::MaterialRecipe recipe;
         recipe.id = "cheryl.opengl:" + name + (kind == CE::Rendering::Materials::Builtin2D::TexturedStrip ? "-strip" : "") + "-material";
@@ -123,7 +171,7 @@ void main() {
                                                                                      : CE::Rendering::Geometry::Topology::Triangles;
         recipe.state = {blend, CE::Rendering::Pipelines::Depth::Disabled, false, CE::Rendering::Pipelines::Cull::None};
         recipe.parameters = {{"projection", CE::Rendering::Parameters::Type::Mat4, true, CE::Rendering::Parameters::Semantic::Projection}};
-        if (!colored) {
+        if (transformed) {
             recipe.parameters.push_back({"view", CE::Rendering::Parameters::Type::Mat4, true, CE::Rendering::Parameters::Semantic::View});
             recipe.parameters.push_back({"model", CE::Rendering::Parameters::Type::Mat4, true, CE::Rendering::Parameters::Semantic::Model});
             recipe.parameters.push_back(
@@ -137,7 +185,7 @@ void main() {
             recipe.parameters.push_back({"image", CE::Rendering::Parameters::Type::Sampler2D});
         recipe.bindings.emplace(
             "opengl",
-            !colored
+            transformed
                 ? R"JSON({"parameters":{"projection":"projectionMatrix","view":"viewMatrix","model":"modelMatrix","alpha":"in_Alpha","scale":"in_Scale","image":"mytexture"}})JSON"
             : textured ? R"JSON({"parameters":{"projection":"projectionMatrix","image":"mytexture"}})JSON"
                        : R"JSON({"parameters":{"projection":"projectionMatrix"}})JSON"
