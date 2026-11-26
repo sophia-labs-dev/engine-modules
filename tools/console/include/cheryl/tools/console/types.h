@@ -13,7 +13,7 @@
 #include <vector>
 
 namespace CE::Tools::Console {
-    inline constexpr std::size_t max_commands = 32, max_arguments = 8, max_requests = 32;
+    inline constexpr std::size_t max_commands = 64, max_arguments = 8, max_requests = 32;
     inline constexpr std::size_t max_line = 4096, max_text = 1024, max_tokens = 16;
     inline constexpr std::size_t max_output = 8192;
     inline constexpr std::size_t max_nodes = 64, max_depth = 4;

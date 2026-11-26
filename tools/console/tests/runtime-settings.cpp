@@ -591,20 +591,22 @@ namespace CE::Tools::Console {
         Runtime::Service service;
         const auto client = service.connect();
         std::vector<std::unique_ptr<UnsignedSetting>> modules;
-        for (unsigned index = 0; index < 10; ++index)
+        constexpr std::size_t engine_commands = 14;
+        constexpr auto module_settings = (max_commands - engine_commands) / 2 + 1;
+        for (std::size_t index = 0; index < module_settings; ++index)
             modules.push_back(
                 std::make_unique<UnsignedSetting>(
                     service.registry(), "module.limit" + std::to_string(index), "Module extension", 1, 8,
                     UnsignedSettingOwner{[] { return 1u; }, [](std::uint64_t) { return true; }}, 1, 2
                 )
             );
-        ASSERT_EQ(service.registry().commands(client->context()).size(), 20u);
+        ASSERT_EQ(service.registry().commands(client->context()).size(), module_settings * 2);
         EXPECT_THROW(service.attach(runtime, host.engine), std::runtime_error);
-        EXPECT_EQ(service.registry().commands(client->context()).size(), 20u);
+        EXPECT_EQ(service.registry().commands(client->context()).size(), module_settings * 2);
         EXPECT_FALSE(service.registry().describe("engine.fps_max.set", client->context()));
         modules.pop_back();
         service.attach(runtime, host.engine);
-        EXPECT_EQ(service.registry().commands(client->context()).size(), 32u);
+        EXPECT_EQ(service.registry().commands(client->context()).size(), max_commands);
         EXPECT_TRUE(service.registry().describe("engine.fps_max.set", client->context()));
         EXPECT_THROW(service.attach(runtime, host.engine), std::logic_error);
     }
