@@ -30,6 +30,7 @@ namespace CE::Tools::Console::Presentation {
             std::pair<std::string_view, std::string_view>{"exit", "Close the application."},
             std::pair<std::string_view, std::string_view>{"find", "find <text> - Search command names and descriptions."},
             std::pair<std::string_view, std::string_view>{"help", "help [command] - List commands or show command usage."},
+            std::pair<std::string_view, std::string_view>{"namespaces", "List available command namespaces; use find <namespace>. to explore."},
             std::pair<std::string_view, std::string_view>{
                 "log_level", "log_level [trace|debug|info|warn|error|critical|off] - Filter retained engine logs by severity."
             },
@@ -306,7 +307,7 @@ namespace CE::Tools::Console::Presentation {
         if (!client_) throw std::invalid_argument("Console Model requires an owned connection");
         entries_.reserve(Core::max_requests);
         scope_ = client_->scope();
-        notice_ = "Type help for a list of commands.\n";
+        notice_ = "Type namespaces to list command namespaces, or help for all commands.\n";
     }
     Model::~Model() { close(); }
 
@@ -616,7 +617,8 @@ namespace CE::Tools::Console::Presentation {
             }
             const auto count = parsed->tokens.size();
             if ((command == "help" && count > 2) || (command == "find" && count != 2) ||
-                ((command == "clear" || command == "quit" || command == "exit" || command == "toggleconsole") && count != 1)) {
+                ((command == "clear" || command == "quit" || command == "exit" || command == "toggleconsole" || command == "namespaces") &&
+                 count != 1)) {
                 refuse(line, {Core::Code::Arguments, line.size(), 0});
                 return false;
             }
@@ -680,6 +682,20 @@ namespace CE::Tools::Console::Presentation {
                 help(count == 2 ? parsed->tokens[1].text : std::string_view{});
                 write("] " + std::string{line} + '\n' + notice_);
                 notice_.clear();
+                return true;
+            }
+            if (command == "namespaces") {
+                std::set<std::string> names;
+                for (const auto& descriptor : commands()) {
+                    const auto dot = descriptor.name.find('.');
+                    if (dot != std::string::npos && dot != 0)
+                        names.insert(descriptor.name.substr(0, dot));
+                }
+                std::string result = names.empty() ? "No command namespaces.\n" : "Command namespaces:\n";
+                for (const auto& name : names)
+                    result += name + ".*\n";
+                result += "Use find <namespace>. to explore; help lists all commands; help <command> shows usage.\n";
+                write("] " + std::string{line} + '\n' + result);
                 return true;
             }
             if (command == "find") {

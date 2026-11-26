@@ -324,6 +324,123 @@ namespace CE::Tools::Console {
         EXPECT_EQ(local.suggestions("ec"), std::vector<std::string>{"echo"});
     }
 
+    TEST(ConsoleModel, NamespacesListSortedUniqueCommandRoots) {
+        auto connection = application();
+        connection->action("world.climate.read", Other);
+        connection->action("world.climate.write", Other);
+        connection->action("render.draw", Other);
+        std::vector<std::pair<std::string, bool>> output;
+        Presentation::Model model(connection);
+        ASSERT_TRUE(model.submit("alias tools.inspect \"world.climate.read\""));
+        ASSERT_TRUE(model.submit("alias world.snapshot \"world.climate.read\""));
+        model.set_output_sink([&](std::string_view text, bool error) { output.emplace_back(text, error); });
+        ASSERT_TRUE(model.submit("namespaces"));
+        ASSERT_EQ(output.size(), 1u);
+        EXPECT_FALSE(output.front().second);
+        const auto& listing = output.front().first;
+        const auto app = listing.find("app.*"), render = listing.find("render.*"), tools = listing.find("tools.*"),
+                   world = listing.find("world.*");
+        ASSERT_NE(app, std::string::npos);
+        ASSERT_NE(render, std::string::npos);
+        ASSERT_NE(tools, std::string::npos);
+        ASSERT_NE(world, std::string::npos);
+        EXPECT_LT(app, render);
+        EXPECT_LT(render, tools);
+        EXPECT_LT(tools, world);
+        EXPECT_EQ(listing.find("world.*", world + 1), std::string::npos);
+        EXPECT_EQ(listing.find("world.climate.*"), std::string::npos);
+        EXPECT_EQ(listing.find("world.climate.read"), std::string::npos);
+        EXPECT_NE(listing.find("find <namespace>"), std::string::npos);
+        EXPECT_NE(listing.find("help <command>"), std::string::npos);
+        EXPECT_TRUE(model.entries().empty());
+        EXPECT_EQ(connection->owner()->prepared[Other], 0u);
+        model.pump();
+        EXPECT_EQ(output.size(), 1u);
+    }
+
+    TEST(ConsoleModel, NamespacesRespectRightsAndOwnerGates) {
+        auto connection = application();
+        connection->action("world.visible", Other);
+        connection->action("hidden.secret", Other, 4);
+        std::vector<std::string> output;
+        Presentation::Model model(connection);
+        ASSERT_TRUE(model.submit("alias personal.inspect \"echo example\""));
+        model.set_output_sink([&](std::string_view text, bool error) {
+            EXPECT_FALSE(error);
+            output.emplace_back(text);
+        });
+        ASSERT_TRUE(model.submit("namespaces"));
+        ASSERT_EQ(output.size(), 1u);
+        EXPECT_NE(output.back().find("app.*"), std::string::npos);
+        EXPECT_NE(output.back().find("world.*"), std::string::npos);
+        EXPECT_NE(output.back().find("personal.*"), std::string::npos);
+        EXPECT_EQ(output.back().find("hidden"), std::string::npos);
+        connection->owner()->admitted = false;
+        ASSERT_TRUE(model.submit("namespaces"));
+        ASSERT_EQ(output.size(), 2u);
+        EXPECT_EQ(output.back().find("app.*"), std::string::npos);
+        EXPECT_EQ(output.back().find("world.*"), std::string::npos);
+        EXPECT_EQ(output.back().find("hidden"), std::string::npos);
+        EXPECT_NE(output.back().find("personal.*"), std::string::npos);
+        EXPECT_TRUE(model.entries().empty());
+        EXPECT_EQ(connection->owner()->prepared[Other], 0u);
+    }
+
+    TEST(ConsoleModel, NamespacesExplainEmptyListsAndValidateArguments) {
+        auto connection = std::make_shared<Connection>();
+        // The descriptor domain is "app", but an unqualified name has no namespace.
+        connection->action("unqualified", Other);
+        std::vector<std::pair<std::string, bool>> output;
+        Presentation::Model model(connection);
+        EXPECT_EQ(model.suggestions("names"), std::vector<std::string>{"namespaces"});
+        model.help("namespaces");
+        EXPECT_NE(model.text().find("namespaces - "), std::string::npos);
+        model.set_output_sink([&](std::string_view text, bool error) { output.emplace_back(text, error); });
+        ASSERT_TRUE(model.submit("namespaces"));
+        ASSERT_EQ(output.size(), 1u);
+        EXPECT_FALSE(output.back().second);
+        EXPECT_NE(output.back().first.find("No command namespaces."), std::string::npos);
+        EXPECT_EQ(output.back().first.find("app.*"), std::string::npos);
+        EXPECT_NE(output.back().first.find("find <namespace>"), std::string::npos);
+        EXPECT_NE(output.back().first.find("help <command>"), std::string::npos);
+        EXPECT_FALSE(model.submit("namespaces extra"));
+        ASSERT_TRUE(model.failure());
+        EXPECT_EQ(model.failure()->code, Code::Arguments);
+        ASSERT_EQ(output.size(), 2u);
+        EXPECT_TRUE(output.back().second);
+        EXPECT_TRUE(model.entries().empty());
+        EXPECT_EQ(connection->owner()->prepared[Other], 0u);
+    }
+
+    TEST(ConsoleModel, RegisteredNamespacesUsesItsHostHandler) {
+        auto connection = application();
+        connection->action("namespaces", Other);
+        std::vector<std::string> output;
+        Presentation::Model model(connection);
+        model.set_output_sink([&](std::string_view text, bool error) {
+            EXPECT_FALSE(error);
+            output.emplace_back(text);
+        });
+        ASSERT_TRUE(model.submit("namespaces"));
+        ASSERT_EQ(model.entries().size(), 1u);
+        EXPECT_EQ(model.entries().front().result.stage, Stage::Queued);
+        EXPECT_EQ(connection->owner()->effects[Other], 0u);
+        model.pump();
+        EXPECT_EQ(connection->owner()->effects[Other], 1u);
+        EXPECT_EQ(model.entries().front().result.stage, Stage::Succeeded);
+        ASSERT_EQ(output.size(), 2u);
+        EXPECT_EQ(output.back(), "true\n");
+        EXPECT_EQ(output.front().find("app.*"), std::string::npos);
+
+        auto denied = application();
+        denied->action("namespaces", Other, 4);
+        Presentation::Model hidden(denied);
+        EXPECT_FALSE(hidden.submit("namespaces"));
+        EXPECT_TRUE(hidden.entries().empty());
+        EXPECT_TRUE(hidden.suggestions("names").empty());
+        EXPECT_EQ(hidden.text().find("app.*"), std::string::npos);
+    }
+
     TEST(ConsoleModel, AliasErrorsUseOriginalInputSpans) {
         auto connection = application();
         Presentation::Model model(connection);
