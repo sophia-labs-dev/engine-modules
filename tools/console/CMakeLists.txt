@@ -8,7 +8,7 @@ add_library(${TARGET_LIB_MODULE_CONSOLE} ${CHERYL_LIBRARY_TYPE}
     src/model.cpp src/view.cpp src/input.cpp
     src/command-buffer.cpp src/bindings.cpp src/button.cpp
     src/runtime/runner.cpp src/runtime/report.cpp src/runtime/io.cpp
-    src/runtime/command.cpp src/runtime/diagnostics.cpp)
+    src/runtime/command.cpp src/runtime/diagnostics.cpp src/runtime/settings.cpp)
 add_library(Cheryl::Console ALIAS ${TARGET_LIB_MODULE_CONSOLE})
 cheryl_register_public_component(${TARGET_LIB_MODULE_CONSOLE} FEATURE CHERYL_HAS_CONSOLE)
 target_compile_features(${TARGET_LIB_MODULE_CONSOLE} PUBLIC cxx_std_23)

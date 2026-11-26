@@ -26,3 +26,8 @@ cheryl_add_test_suite(tests-console-runtime
     DEFINITIONS CONSOLE_RUNTIME_TEST_ROOT="${CMAKE_CURRENT_BINARY_DIR}")
 add_test(NAME console_runtime_io COMMAND tests-console-runtime "--gtest_filter=ConsoleRuntimeIo.*")
 set_tests_properties(console_runtime_io PROPERTIES TIMEOUT 30 LABELS "console;runtime;io")
+cheryl_add_test_suite(tests-console-settings
+    SOURCES runtime-settings.cpp
+    LIBRARIES Cheryl::Console)
+add_test(NAME console_runtime_settings COMMAND tests-console-settings "--gtest_filter=ConsoleRuntimeSettings.*")
+set_tests_properties(console_runtime_settings PROPERTIES TIMEOUT 90 LABELS "console;runtime;settings")
