@@ -1,6 +1,8 @@
 #include <ui/rmlui/scene.h>
+#include <ui/rmlui/scene-cache.h>
 
 #include <assets/resources/shader-asset-builder.h>
+#include <assets/resources/image-upload-cache.h>
 
 #include <core/engine/engine-context.h>
 #include <ext/matrix_clip_space.hpp>
@@ -9,7 +11,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <map>
 #include <thread>
 #include <utility>
 
@@ -70,38 +71,58 @@ namespace CE::UI::RmlUi {
         const CE::Diagnostics::DomainId domain;
         const std::thread::id owner;
         Materials defaults;
-        std::map<std::weak_ptr<const CE::Assets::Images::Decoded>, std::weak_ptr<const CE::Rendering::Resources::Image>, std::owner_less<>>
-            images;
+        SceneCache scenes;
+        CE::Assets::Images::ImageUploadCache images;
 
         explicit State(const CE::Rendering::Resources::Provider& provider)
-        : domain(provider.diagnostic_id()), owner(std::this_thread::get_id()) {}
+        : domain(provider.diagnostic_id()), owner(std::this_thread::get_id()), images(provider) {}
+
+        Scene upload_default(
+            const SceneUploader& uploader,
+            CE::Rendering::Resources::Provider& provider,
+            const RecordedScene& recording,
+            RecordedScene* movable = nullptr
+        ) {
+            // Validate before any hit: a cached scene never bypasses native ownership.
+            if (std::this_thread::get_id() != owner || provider.diagnostic_id() != domain)
+                throw Exceptions::failed_operation(CE_HERE, "RmlUi upload requires its original provider and platform owner");
+            if (recording.draws().empty())
+                return Scene{};
+            if (const auto* retained = scenes.find(recording))
+                return *retained;
+            if (!defaults.solid || !defaults.textured) {
+                auto* builder = provider.shader_asset_builder();
+                if (!builder)
+                    throw Exceptions::failed_operation(CE_HERE, "RmlUi defaults require a provider with built-in 2D materials");
+                Materials candidate;
+                candidate.solid = builder->build_builtin_material(
+                    CE::Rendering::Materials::Builtin2D::SolidColor, CE::Rendering::Pipelines::Blend::PremultipliedAlpha
+                );
+                candidate.textured = builder->build_builtin_material(
+                    CE::Rendering::Materials::Builtin2D::TexturedColor, CE::Rendering::Pipelines::Blend::PremultipliedAlpha
+                );
+                if (!candidate.solid || !candidate.textured)
+                    throw Exceptions::failed_operation(CE_HERE, "RmlUi provider returned missing built-in 2D materials");
+                validate_materials(recording, candidate);
+                defaults = std::move(candidate);
+            }
+            auto scene = uploader.upload(provider, recording, defaults);
+            auto retained =
+                movable ? std::make_shared<const RecordedScene>(std::move(*movable)) : std::make_shared<const RecordedScene>(recording);
+            scenes.remember(std::move(retained), scene);
+            return scene;
+        }
     };
 
     SceneUploader::SceneUploader(const CE::Rendering::Resources::Provider& provider)
     : state_(std::make_shared<State>(provider)) {}
 
     Scene SceneUploader::upload(CE::Rendering::Resources::Provider& provider, const RecordedScene& recording) const {
-        if (std::this_thread::get_id() != state_->owner || provider.diagnostic_id() != state_->domain)
-            throw Exceptions::failed_operation(CE_HERE, "RmlUi upload requires its original provider and platform owner");
-        if (recording.draws().empty())
-            return Scene{};
-        if (!state_->defaults.solid || !state_->defaults.textured) {
-            auto* builder = provider.shader_asset_builder();
-            if (!builder)
-                throw Exceptions::failed_operation(CE_HERE, "RmlUi defaults require a provider with built-in 2D materials");
-            Materials candidate;
-            candidate.solid = builder->build_builtin_material(
-                CE::Rendering::Materials::Builtin2D::SolidColor, CE::Rendering::Pipelines::Blend::PremultipliedAlpha
-            );
-            candidate.textured = builder->build_builtin_material(
-                CE::Rendering::Materials::Builtin2D::TexturedColor, CE::Rendering::Pipelines::Blend::PremultipliedAlpha
-            );
-            if (!candidate.solid || !candidate.textured)
-                throw Exceptions::failed_operation(CE_HERE, "RmlUi provider returned missing built-in 2D materials");
-            validate_materials(recording, candidate);
-            state_->defaults = std::move(candidate);
-        }
-        return upload(provider, recording, state_->defaults);
+        return state_->upload_default(*this, provider, recording);
+    }
+
+    Scene SceneUploader::upload(CE::Rendering::Resources::Provider& provider, RecordedScene&& recording) const {
+        return state_->upload_default(*this, provider, recording, &recording);
     }
 
     Scene
@@ -119,22 +140,12 @@ namespace CE::UI::RmlUi {
         scene.draws_.reserve(recording.draws().size());
         const CE::Rendering::Parameters::PassSemantics pass{scene.projection_, glm::mat4{1}};
         const auto constraints = ui_constraints();
-        std::erase_if(state_->images, [](const auto& entry) { return entry.first.expired() || entry.second.expired(); });
         for (const auto& draw : recording.draws()) {
             CE::Rendering::DrawStyle2D style;
             style.material = draw.texture ? materials.textured : materials.solid;
             style.clip = draw.clip;
             if (draw.texture) {
-                const std::weak_ptr<const CE::Assets::Images::Decoded> generation = draw.texture;
-                auto& cached = state_->images[generation];
-                auto image = cached.lock();
-                if (!image) {
-                    image = provider.create_image(*draw.texture);
-                    if (!image || image->pixel_size().width != draw.texture->size.width ||
-                        image->pixel_size().height != draw.texture->size.height)
-                        throw Exceptions::failed_operation(CE_HERE, "RmlUi image upload returned missing or incompatible metadata");
-                    cached = image;
-                }
+                auto image = state_->images.upload(provider, draw.texture);
                 style.parameters.emplace(
                     materials.image_parameter, CE::Rendering::Parameters::ImageBinding{std::move(image), materials.image_unit}
                 );
@@ -150,8 +161,8 @@ namespace CE::UI::RmlUi {
     }
 
     std::future<Scene> SceneUploader::submit(const CE::Runtime::PlatformDispatcher::Submission& platform, RecordedScene recording) const {
-        return platform.submit([uploader = *this, recording = std::move(recording)](CE::Runtime::Context& engine) {
-            return uploader.upload(engine.resources(), recording);
+        return platform.submit([uploader = *this, recording = std::move(recording)](CE::Runtime::Context& engine) mutable {
+            return uploader.upload(engine.resources(), std::move(recording));
         });
     }
 

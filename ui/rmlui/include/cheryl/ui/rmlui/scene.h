@@ -52,6 +52,8 @@ namespace CE::UI::RmlUi {
         // Defaults are built lazily on the provider owner from backend-owned
         // resources. Explicit Materials select application overrides instead.
         [[nodiscard]] CE_UI_RMLUI_API Scene upload(CE::Rendering::Resources::Provider& provider, const RecordedScene& recording) const;
+        // Same default-material cache; transfer CPU vertices into it on a miss.
+        [[nodiscard]] CE_UI_RMLUI_API Scene upload(CE::Rendering::Resources::Provider& provider, RecordedScene&& recording) const;
         [[nodiscard]] CE_UI_RMLUI_API Scene
         upload(CE::Rendering::Resources::Provider& provider, const RecordedScene& recording, const Materials& materials) const;
         [[nodiscard]] CE_UI_RMLUI_API std::future<Scene>
@@ -77,7 +79,11 @@ namespace CE::UI::RmlUi {
  */
 
 /** @fn CE::UI::RmlUi::Scene CE::UI::RmlUi::SceneUploader::upload(CE::Rendering::Resources::Provider& provider, const RecordedScene& recording) const
- * Upload recording on the original provider and platform owner. Lazily request provider-owned builtin UI materials for the first nonempty scene; unsupported providers reject. Empty recordings require no defaults. Input recording remains reusable; returned Scene retains resources. Failure throws without returning a partial scene; prior scenes remain valid.
+ * Upload recording on the original provider and platform owner. Exact default-material recordings reuse a bounded complete-scene cache shared by uploader copies. Lazily request provider-owned builtin UI materials for the first nonempty scene; unsupported providers reject. Empty recordings require no defaults. Input recording remains reusable; returned Scene retains resources. Failure throws without returning a partial scene; prior scenes remain valid. Explicit Materials uploads bypass complete-scene caching.
+ */
+
+/** @fn CE::UI::RmlUi::Scene CE::UI::RmlUi::SceneUploader::upload(CE::Rendering::Resources::Provider& provider, RecordedScene&& recording) const
+ * Apply the same owner/domain and default-material cache contract, moving the recording into cache ownership on a cacheable miss. A hit leaves the input unretained. Failure may consume the input but preserves prior scenes.
  */
 
 /** @fn CE::UI::RmlUi::Scene CE::UI::RmlUi::SceneUploader::upload(CE::Rendering::Resources::Provider& provider, const RecordedScene& recording, const Materials& materials) const

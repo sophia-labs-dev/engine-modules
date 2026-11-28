@@ -1,4 +1,5 @@
 #include <cheryl/tools/console/runtime/settings.h>
+#include <cheryl/tools/console/runtime/deferred-work.h>
 
 #include <cheryl/core/display/window-interface.h>
 #include <cheryl/core/engine/engine-context.h>
@@ -40,19 +41,21 @@ namespace CE::Tools::Console::Runtime {
             if (!active->load())
                 throw CE::Exceptions::failed_operation(CE_HERE, "Engine settings registration was retired");
         }
-        void fail(Work& work) noexcept {
+        DeferredFailure mapped_failure(std::exception_ptr failure) {
             try {
-                throw;
+                std::rethrow_exception(failure);
             } catch (const CE::Exceptions::invalid_args&) {
-                work.result.stage = Stage::Refused;
-                work.result.failure = {Code::Range};
+                return {Stage::Refused, {Code::Range}};
             } catch (const std::bad_alloc&) {
-                work.result.stage = Stage::Failed;
-                work.result.failure = {Code::Allocation};
+                return {Stage::Failed, {Code::Allocation}};
             } catch (...) {
-                work.result.stage = Stage::Failed;
-                work.result.failure = {Code::Owner};
+                return {Stage::Failed, {Code::Owner}};
             }
+        }
+        void fail(Work& work) noexcept {
+            const auto mapped = mapped_failure(std::current_exception());
+            work.result.stage = mapped.stage;
+            work.result.failure = mapped.failure;
         }
         class PolicyWork final : public Work {
             Active active_;
@@ -74,61 +77,6 @@ namespace CE::Tools::Console::Runtime {
                 }
             }
             void close() noexcept override {
-                if (!terminal(result.stage)) {
-                    result.stage = Stage::Cancelled;
-                    result.failure = {Code::Cancelled};
-                }
-            }
-        };
-        class WindowWork final : public Work {
-            Active active_;
-            Active cancelled_ = std::make_shared<std::atomic_bool>(false);
-            CE::Runtime::PlatformDispatcher::Submission submission_;
-            PlatformOperation operation_;
-            std::function<void()> validate_;
-            std::future<Value> completion_;
-        public:
-            WindowWork(
-                Active active,
-                CE::Runtime::PlatformDispatcher::Submission submission,
-                PlatformOperation operation,
-                Value initial,
-                std::function<void()> validate
-            )
-            : active_(std::move(active)),
-              submission_(std::move(submission)),
-              operation_(std::move(operation)),
-              validate_(std::move(validate)) {
-                result.value = std::move(initial);
-            }
-            void step() noexcept override {
-                if (terminal(result.stage))
-                    return;
-                try {
-                    require_active(active_);
-                    if (!completion_.valid()) {
-                        if (validate_)
-                            validate_();
-                        completion_ = submission_.submit([active = active_, cancelled = cancelled_,
-                                                          operation = operation_](CE::Runtime::Context& engine) {
-                            require_active(active);
-                            if (cancelled->load())
-                                throw CE::Exceptions::failed_operation(CE_HERE, "Window setting request was cancelled");
-                            return operation(engine);
-                        });
-                    }
-                    if (completion_.wait_for(std::chrono::seconds{0}) != std::future_status::ready) {
-                        result.stage = Stage::Pending;
-                        return;
-                    }
-                    result.value = completion_.get();
-                    result.stage = Stage::Succeeded;
-                } catch (...) {
-                    fail(*this);
-                }
-            }
-            void close() noexcept override {
-                cancelled_->store(true);
                 if (!terminal(result.stage)) {
                     result.stage = Stage::Cancelled;
                     result.failure = {Code::Cancelled};
@@ -191,7 +139,12 @@ namespace CE::Tools::Console::Runtime {
         };
         const auto window = [active = active_,
                              submission](PlatformOperation operation, Value initial, std::function<void()> validate = {}) {
-            return std::make_shared<WindowWork>(active, submission, std::move(operation), std::move(initial), std::move(validate));
+            DeferredWorkOptions options;
+            options.initial = std::move(initial);
+            options.admit = [active] { require_active(active); };
+            options.validate = std::move(validate);
+            options.map_failure = mapped_failure;
+            return std::make_shared<DeferredWork>(submission, std::move(operation), std::move(options));
         };
 
         const auto fps = scalar("fps");

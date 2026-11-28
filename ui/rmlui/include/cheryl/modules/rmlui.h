@@ -8,5 +8,6 @@
 
 #include <cheryl/ui/rmlui/input.h>
 #include <cheryl/ui/rmlui/rendering.h>
+#include <cheryl/ui/rmlui/scene-cache.h>
 #include <cheryl/ui/rmlui/scene.h>
 #include <cheryl/ui/rmlui/session.h>

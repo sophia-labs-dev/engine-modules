@@ -124,9 +124,10 @@ namespace {
     RecordedScene recording(const std::shared_ptr<TextureData>& image = {}, const std::size_t count = 1) {
         RenderTarget renderer;
         renderer.set_view({320, 240});
-        const std::array<Rml::Vertex, 3> vertices{Rml::Vertex{{0, 0}, {128, 128, 128, 128}, {0, 0}},
-                                                  Rml::Vertex{{10, 0}, {128, 128, 128, 128}, {1, 0}},
-                                                  Rml::Vertex{{0, 10}, {128, 128, 128, 128}, {0, 1}}};
+        const std::array<Rml::Vertex, 3> vertices{
+            Rml::Vertex{{0, 0}, {128, 128, 128, 128}, {0, 0}}, Rml::Vertex{{10, 0}, {128, 128, 128, 128}, {1, 0}},
+            Rml::Vertex{{0, 10}, {128, 128, 128, 128}, {0, 1}}
+        };
         constexpr std::array<int, 3> indices{0, 1, 2};
         const auto geometry = renderer.CompileGeometry({vertices.data(), vertices.size()}, {indices.data(), indices.size()});
         const auto handle = image ? renderer.GenerateTexture({image->pixels.data(), image->pixels.size()}, {1, 1}) : 0;
@@ -136,6 +137,105 @@ namespace {
         return renderer.finish_recording();
     }
 
+    struct DefaultUploader {
+        Materials supplied = materials(true, "image");
+        CE::Testing::MaterialBuilder builder;
+        MemoryProvider provider;
+        SceneUploader uploader{provider};
+
+        DefaultUploader() {
+            builder.values = {
+                {CE::Rendering::Materials::Builtin2D::SolidColor, supplied.solid},
+                {CE::Rendering::Materials::Builtin2D::TexturedColor, supplied.textured}
+            };
+            provider.builder = &builder;
+        }
+    };
+
+}
+
+TEST(ui_rmlui_scene, cached_defaults) {
+    DefaultUploader fixture;
+    const auto recorded = recording(texture(), 2);
+    const auto first = fixture.uploader.upload(fixture.provider, recorded);
+    auto incoming = recorded;
+    const auto copied_uploader = fixture.uploader;
+    const auto repeated = copied_uploader.upload(fixture.provider, std::move(incoming));
+    EXPECT_EQ(fixture.provider.image_uploads, 1);
+    EXPECT_EQ(fixture.provider.geometry_uploads, 2);
+    EXPECT_EQ(first.draws()[0].geometry, repeated.draws()[0].geometry);
+    EXPECT_EQ(first.draws()[1].geometry, repeated.draws()[1].geometry);
+    EXPECT_EQ(fixture.builder.requests.size(), 2u);
+
+    auto changed = recorded;
+    const_cast<RecordedDraw&>(changed.draws()[0]).vertices[0].x += 1;
+    const auto replacement = fixture.uploader.upload(fixture.provider, std::move(changed));
+    EXPECT_EQ(fixture.provider.geometry_uploads, 4);
+    EXPECT_NE(first.draws()[0].geometry, replacement.draws()[0].geometry);
+    const auto restored = fixture.uploader.upload(fixture.provider, recorded);
+    EXPECT_EQ(fixture.provider.geometry_uploads, 4);
+    EXPECT_EQ(first.draws()[0].geometry, restored.draws()[0].geometry);
+}
+
+TEST(ui_rmlui_scene, cached_owner) {
+    DefaultUploader fixture;
+    const auto recorded = recording();
+    const auto first = fixture.uploader.upload(fixture.provider, recorded);
+    MemoryProvider other;
+    EXPECT_THROW(static_cast<void>(fixture.uploader.upload(other, recorded)), CE::Exceptions::failed_operation);
+    std::exception_ptr error;
+    std::thread foreign([&] {
+        try {
+            static_cast<void>(fixture.uploader.upload(fixture.provider, recorded));
+        } catch (...) {
+            error = std::current_exception();
+        }
+    });
+    foreign.join();
+    ASSERT_TRUE(error);
+    EXPECT_THROW(std::rethrow_exception(error), CE::Exceptions::failed_operation);
+    EXPECT_EQ(fixture.provider.geometry_uploads, 1);
+    EXPECT_EQ(other.geometry_uploads, 0);
+    EXPECT_EQ(fixture.uploader.upload(fixture.provider, recorded).draws()[0].geometry, first.draws()[0].geometry);
+}
+
+TEST(ui_rmlui_scene, uncached_overrides) {
+    DefaultUploader fixture;
+    const auto recorded = recording(texture());
+    const auto defaults = fixture.uploader.upload(fixture.provider, recorded);
+    const auto custom = materials();
+    const auto first = fixture.uploader.upload(fixture.provider, recorded, custom);
+    const auto second = fixture.uploader.upload(fixture.provider, recorded, custom);
+    EXPECT_EQ(fixture.provider.geometry_uploads, 3);
+    EXPECT_NE(defaults.draws()[0].geometry, first.draws()[0].geometry);
+    EXPECT_NE(first.draws()[0].geometry, second.draws()[0].geometry);
+    EXPECT_EQ(first.draws()[0].material, custom.textured);
+    EXPECT_EQ(std::get<CE::Rendering::Parameters::ImageBinding>(first.draws()[0].parameters.at("pixels")).unit, 3u);
+    const auto restored = fixture.uploader.upload(fixture.provider, recorded);
+    EXPECT_EQ(fixture.provider.geometry_uploads, 3);
+    EXPECT_EQ(defaults.draws()[0].geometry, restored.draws()[0].geometry);
+    EXPECT_EQ(restored.draws()[0].material, fixture.supplied.textured);
+}
+
+TEST(ui_rmlui_scene, failed_cache_miss) {
+    DefaultUploader fixture;
+    const auto original = recording();
+    auto current = fixture.uploader.upload(fixture.provider, original);
+    const auto previous = current.draws()[0].geometry;
+    const auto changed = recording(texture(), 2);
+    fixture.provider.fail_geometry = fixture.provider.geometry_uploads + 2;
+    EXPECT_THROW(current = fixture.uploader.upload(fixture.provider, changed), std::runtime_error);
+    EXPECT_EQ(current.draws()[0].geometry, previous);
+    EXPECT_TRUE(fixture.provider.geometry.back().expired());
+    EXPECT_TRUE(fixture.provider.images.back().expired());
+    EXPECT_EQ(fixture.uploader.upload(fixture.provider, original).draws()[0].geometry, previous);
+    const auto failed_count = fixture.provider.geometry_uploads;
+    const auto retry = fixture.uploader.upload(fixture.provider, changed);
+    EXPECT_EQ(retry.draws().size(), 2u);
+    EXPECT_EQ(fixture.provider.geometry_uploads, failed_count + 2);
+    const auto repeated = fixture.uploader.upload(fixture.provider, changed);
+    EXPECT_EQ(fixture.provider.geometry_uploads, failed_count + 2);
+    EXPECT_EQ(repeated.draws()[0].geometry, retry.draws()[0].geometry);
 }
 
 TEST(ui_rmlui_scene, complete_frame) {

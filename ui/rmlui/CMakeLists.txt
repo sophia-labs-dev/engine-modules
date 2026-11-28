@@ -75,6 +75,7 @@ set_target_properties(${TARGET_LIB_MODULE_UI_RMLUI} PROPERTIES
     OUTPUT_NAME "${OUTPUT_LIB_MODULE_UI_RMLUI}"
     ARCHIVE_OUTPUT_DIRECTORY "${CHERYL_BUILD_ROOT}")
 cheryl_configure_library(${TARGET_LIB_MODULE_UI_RMLUI} UI_RMLUI)
+target_compile_definitions(${TARGET_LIB_MODULE_UI_RMLUI} PUBLIC CHERYL_HAS_RMLUI_SCENE_CACHE=1)
 get_target_property(rmlui_owned RmlUi::Core CHERYL_OWNED_UI_DEPENDENCY)
 if(rmlui_owned)
     cheryl_shared_dependency(RmlUi::Core OWNER ${TARGET_LIB_MODULE_UI_RMLUI} OWNED)
