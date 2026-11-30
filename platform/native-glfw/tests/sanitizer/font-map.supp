@@ -1,0 +1,4 @@
+# libdecor-gtk repeats this GDK 3 setter on each GLFW initialization.
+# It replaces the backend-name string without freeing the previous string.
+# Limit this exception to the restart probe; Fontconfig remains unfiltered.
+leak:gdk_set_allowed_backends

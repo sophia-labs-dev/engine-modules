@@ -5,6 +5,8 @@
 #include <cstring>
 #include <dlfcn.h>
 
+extern "C" const char* __lsan_default_suppressions();
+
 namespace {
     bool leak_external() {
         // Use the real dependency allocator without needing a compositor or GPU.
@@ -37,6 +39,7 @@ int main(const int argc, const char* const* argv) {
         return 2;
     // Exercise the same diagnostics owner pulled into static display consumers.
     CE::Platform::GLFW::Detail::report_glfw_diagnostics("lsan_probe", true);
+    std::fprintf(stderr, "default suppressions: [%s]\n", __lsan_default_suppressions());
     if (!leak_external())
         return 77;
     if (std::strcmp(argv[1], "application") == 0)

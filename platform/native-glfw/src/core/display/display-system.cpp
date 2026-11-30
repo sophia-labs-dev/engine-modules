@@ -1,5 +1,6 @@
 #include <core/display/display-system.h>
 #include "glfw-diagnostics.h"
+#include "glfw-font-map.h"
 
 #include <internals/exceptions.h>
 #include <internals/compile-time-logging.hpp>
@@ -19,6 +20,7 @@ namespace CE::Platform::GLFW {
         std::atomic<std::uint64_t> next_monitor_id{1};
         std::mutex glfw_lifetime_mutex;
         std::size_t glfw_displays = 0;
+        Detail::GlfwFontMap glfw_font_map;
     }
 
     DisplaySystem::GlfwLibrary::GlfwLibrary() {
@@ -31,8 +33,11 @@ namespace CE::Platform::GLFW {
                 failed = glfwInit() != GLFW_TRUE;
                 if (failed)
                     Detail::restore_glfw_diagnostics();
-                else
+                else {
                     initialized = true;
+                    if (glfwGetPlatform() == GLFW_PLATFORM_WAYLAND)
+                        glfw_font_map.acquire();
+                }
             }
             if (!failed)
                 ++glfw_displays;
@@ -52,6 +57,7 @@ namespace CE::Platform::GLFW {
             std::lock_guard lock(glfw_lifetime_mutex);
             if (--glfw_displays == 0) {
                 glfwTerminate();
+                glfw_font_map.release();
                 Detail::restore_glfw_diagnostics();
             }
         }
