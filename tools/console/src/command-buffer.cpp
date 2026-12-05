@@ -85,7 +85,7 @@ namespace CE::Tools::Console {
             return result;
         }
 
-        std::string quoted(std::string_view text) {
+        std::string quote_alias(std::string_view text) {
             std::string result = "\"";
             for (const auto byte : text) {
                 if (byte == '"' || byte == '\\')
@@ -311,7 +311,7 @@ namespace CE::Tools::Console {
                 if (name == "alias" && parsed->size() == 1) {
                     if (print)
                         for (const auto& alias : aliases_)
-                            print("alias " + alias.name + ' ' + quoted(alias.body) + '\n');
+                            print("alias " + alias.name + ' ' + quote_alias(alias.body) + '\n');
                     return {};
                 }
                 if (name == "unaliasall") {
@@ -393,7 +393,7 @@ namespace CE::Tools::Console {
     std::string CommandBuffer::export_aliases() const {
         std::string text;
         for (const auto& alias : aliases_)
-            text += "alias " + alias.name + ' ' + quoted(alias.body) + '\n';
+            text += "alias " + alias.name + ' ' + quote_alias(alias.body) + '\n';
         return text;
     }
 }

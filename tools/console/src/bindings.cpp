@@ -206,7 +206,7 @@ namespace CE::Tools::Console::Presentation {
             return result;
         }
 
-        std::string quoted(std::string_view value) {
+        std::string quote_binding(std::string_view value) {
             std::string result = "\"";
             for (const auto character : value) {
                 if (character == '\\' || character == '"')
@@ -535,7 +535,7 @@ namespace CE::Tools::Console::Presentation {
     std::string Bindings::export_bindings() const {
         std::string result;
         for (const auto& definition : definitions())
-            result += "bind " + quoted(definition.key) + " " + quoted(definition.command) + '\n';
+            result += "bind " + quote_binding(definition.key) + " " + quote_binding(definition.command) + '\n';
         return result;
     }
 }
