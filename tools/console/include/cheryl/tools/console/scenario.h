@@ -38,8 +38,8 @@ namespace CE::Tools::Console::Scenario {
     class CE_TYPE_API Plan {
         std::shared_ptr<const Detail::PlanData> data_;
         explicit Plan(std::shared_ptr<const Detail::PlanData> data) : data_(std::move(data)) {}
-        friend Checked<Plan> prepare(const Registry&, const Context&, std::string_view);
-        friend Checked<Plan> prepare(const Registry&, const Channels&, std::string_view);
+        friend CE_CONSOLE_API Checked<Plan> prepare(const Registry&, const Context&, std::string_view);
+        friend CE_CONSOLE_API Checked<Plan> prepare(const Registry&, const Channels&, std::string_view);
         friend class Run;
     public:
         CE_CONSOLE_API std::string_view fixture() const noexcept;
