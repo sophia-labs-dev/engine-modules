@@ -64,7 +64,9 @@ function(cheryl_add_rmlui_source)
     foreach(source IN ITEMS FontEngineInterfaceDefault FontFace FontFaceHandleDefault FontFaceLayer FontFamily FontProvider)
         target_sources(rmlui_core PRIVATE "${font_source}/${source}.cpp")
     endforeach()
-    target_sources(rmlui_core PRIVATE "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../private/font-provider.cpp")
+    target_sources(rmlui_core PRIVATE
+        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../private/font-provider.cpp"
+        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../private/observer-ptr.cpp")
     target_include_directories(rmlui_core PRIVATE "${font_source}")
     target_compile_features(rmlui_core PRIVATE cxx_std_17)
     set_target_properties(rmlui_core PROPERTIES
