@@ -1,0 +1,58 @@
+name: Build public modules with Engine
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  modules:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, linkage: static, cc: gcc-14, cxx: g++-14}
+          - {os: ubuntu-24.04, linkage: shared, cc: gcc-14, cxx: g++-14}
+          - {os: windows-2025, linkage: static, cc: cl, cxx: cl}
+          - {os: windows-2025, linkage: shared, cc: cl, cxx: cl}
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read compatible Engine revision
+        id: engine
+        shell: bash
+        run: python -c 'import json, os; from pathlib import Path; Path(os.environ["GITHUB_OUTPUT"]).write_text("revision=" + json.loads(Path(".github/engine.json").read_text())["revision"] + "\n")'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: sophia-labs-dev/cheryl-engine
+          ref: ${{ steps.engine.outputs.revision }}
+          path: engine
+          persist-credentials: false
+      - uses: ./engine/.github/actions/prepare-dependencies
+        with:
+          source-directory: engine
+          profile: modules
+          cache-job: modules-${{ matrix.linkage }}
+      - name: Build and check Linux composition
+        if: runner.os == 'Linux'
+        run: |
+          python engine/.github/ci/run.py --source engine --modules-source . --build-dir build/ci --profile modules --build-type Release --linkage ${{ matrix.linkage }} --hwloc ON --sdk
+      - name: Build and check Windows composition
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'MSVC x64 tools are unavailable' }
+          & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          python engine/.github/ci/run.py --source engine --modules-source . --build-dir build/ci --profile modules --build-type RelWithDebInfo --linkage ${{ matrix.linkage }} --hwloc ON --sdk
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }

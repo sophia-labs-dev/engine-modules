@@ -1,3 +1,4 @@
+get_filename_component(CHERYL_MODULES_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 if(NOT CHERYL_REPOSITORY_ROOT AND TARGET Cheryl::Engine)
     get_target_property(CHERYL_REPOSITORY_ROOT Cheryl::Engine CHERYL_REPOSITORY_ROOT)
 endif()
