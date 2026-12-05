@@ -1,0 +1,43 @@
+cmake_minimum_required(VERSION 3.28)
+
+# Engine supplies the shared build contract and dependency pins.
+if(NOT TARGET Cheryl::Engine)
+    project(cheryl_modules LANGUAGES C CXX)
+    set(CHERYL_ENGINE_SOURCE_DIR "" CACHE PATH "Cheryl Engine checkout")
+    if(NOT EXISTS "${CHERYL_ENGINE_SOURCE_DIR}/projects/engine/CMakeLists.txt")
+        message(FATAL_ERROR "Set CHERYL_ENGINE_SOURCE_DIR to a Cheryl Engine checkout")
+    endif()
+    set(CHERYL_MODULES_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_subdirectory("${CHERYL_ENGINE_SOURCE_DIR}" engine)
+    return()
+endif()
+
+foreach(entry IN ITEMS
+        "DEBUG_TERMINAL_LINUX|platform/debug-terminal-linux"
+        "NATIVE_GLFW|platform/native-glfw" "NATIVE_SDL3|platform/native-sdl3"
+        "OPENGL|graphics/opengl" "UI_TGUI|ui/tgui" "UI_RMLUI|ui/rmlui"
+        "CONSOLE|tools/console" "AUDIO_MINIAUDIO|audio/miniaudio")
+    string(REPLACE "|" ";" fields "${entry}")
+    list(GET fields 0 option)
+    list(GET fields 1 directory)
+    if(CHERYL_BUILD_${option})
+        add_subdirectory("${directory}")
+    endif()
+endforeach()
+if(TARGET Cheryl::DebugTerminal::Linux AND NOT TARGET Cheryl::DebugTerminal)
+    add_library(Cheryl::DebugTerminal ALIAS ${TARGET_LIB_MODULE_DEBUG_TERMINAL_LINUX})
+endif()
+if(CHERYL_BUILD_WORKERS AND (CHERYL_BUILD_WORKER_TOPOLOGY_HWLOC OR CHERYL_BUILD_WORKER_TOPOLOGY_JSON))
+    add_subdirectory(runtime/workers)
+endif()
+if(CHERYL_BUILD_STARTUP)
+    add_subdirectory(runtime/startup)
+endif()
+foreach(component IN ITEMS Console Startup OpenGL::Startup NativeGLFW OpenGL UI::TGUI UI::RmlUi Audio::Miniaudio Workers DebugTerminal::Linux)
+    if(TARGET Cheryl::${component})
+        cheryl_select_public_component(Cheryl::${component})
+    endif()
+endforeach()
+if(CHERYL_BUILD_TESTS AND TARGET Cheryl::Console)
+    add_subdirectory(tools/console/tests)
+endif()
