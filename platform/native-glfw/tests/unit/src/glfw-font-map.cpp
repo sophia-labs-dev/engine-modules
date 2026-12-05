@@ -9,7 +9,9 @@ struct _PangoFontFamily;
 
 namespace {
     struct PangoApi {
-        void* library = dlopen("libpangocairo-1.0.so.0", RTLD_NOW | RTLD_LOCAL);
+        // Pango's Fontconfig initialization workers can outlive the font maps.
+        // Keep this explicitly loaded fixture library resident until process exit.
+        void* library = dlopen("libpangocairo-1.0.so.0", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
         _PangoFontMap* (*create)() = nullptr;
         _PangoFontMap* (*get_default)() = nullptr;
         void (*set_default)(_PangoCairoFontMap*) = nullptr;
